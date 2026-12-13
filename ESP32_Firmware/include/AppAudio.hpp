@@ -149,8 +149,7 @@ namespace app
             return;
         }
 
-        int16_t *afe_buffer =
-            new (std::nothrow) int16_t[audio_chunksize]();
+        int16_t *afe_buffer = new (std::nothrow) int16_t[audio_chunksize]();
 
         if (afe_buffer == nullptr)
         {
@@ -260,8 +259,7 @@ namespace app
 
         ei_impulse_result_t result = {};
 
-        float *features_snapshot =
-            new (std::nothrow) float[MODEL_SAMPLE_COUNT];
+        float *features_snapshot = new (std::nothrow) float[MODEL_SAMPLE_COUNT];
 
         if (features_snapshot == nullptr)
         {

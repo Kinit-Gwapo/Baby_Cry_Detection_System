@@ -11,7 +11,7 @@ namespace app
     {
     private:
         constexpr static const char *TAG = "app-mem";
-        esp_timer_handle_t m_periodic_timer;
+        esp_timer_handle_t m_periodic_timer = nullptr;
 
         static void periodic_timer_callback(void *arg)
         {
