@@ -42,7 +42,7 @@ namespace app
         esp_afe_sr_data_t *m_afe_data = nullptr;
 
         std::function<void(bool)> m_crying_fn;
-        bool m_crying;
+        bool m_crying = false;
 
         static void feedTask(void *arg);
         static void detectTask(void *arg);
