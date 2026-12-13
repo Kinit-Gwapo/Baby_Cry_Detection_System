@@ -22,9 +22,9 @@ namespace app
     class AppRmaker
     {
     private:
-        esp_rmaker_node_t *m_rmaker_node;
-        esp_rmaker_device_t *m_device;
-        esp_rmaker_param_t *m_cry_param;
+        esp_rmaker_node_t *m_rmaker_node = nullptr;
+        esp_rmaker_device_t *m_device = nullptr;
+        esp_rmaker_param_t *m_cry_param = nullptr;
 
     public:
         void init()
