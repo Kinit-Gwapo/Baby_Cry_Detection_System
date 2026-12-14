@@ -237,7 +237,76 @@ Settings are in `sdkconfig.defaults`:
 - Required components: `esp_hal_lcd`, `hardware_driver`, `sr_ringbuf`, `esp-sr`, `esp_codec_dev`, `esp-dsp`, `rmaker_app_network`.
 
 ## Unit Testing
-No tests yet. The `test/` folder is empty.
+
+Unit testing is implemented using the Unity testing framework through PlatformIO. The tests focus on the core audio-processing logic that can be tested independently from the ESP32-S3 hardware and ESP-IDF components.
+
+The testable audio-processing logic is separated into `AppAudioUtils.hpp`, allowing the same functions used by the firmware to be tested directly without duplicating their implementation inside the test code.
+
+The unit tests are located in:
+
+```text
+test/
+└── test_audio/
+    └── test_main.cpp
+```
+
+### Test Coverage
+
+The `test_audio` test suite contains 17 test cases covering the following functions:
+
+| Function | Purpose | Test Cases |
+|---|---|---:|
+| `convert_sample()` | Converts 32-bit microphone samples to 16-bit samples | 5 |
+| `buffer_ready()` | Determines whether the audio buffer contains enough samples | 2 |
+| `append_sample()` | Adds samples to the circular audio buffer and handles overwriting | 1 |
+| `copy_ordered_samples()` | Copies circular-buffer samples in chronological order | 1 |
+| `select_classification()` | Selects the classification result with the highest confidence value | 3 |
+| `update_crying_state()` | Updates the crying state and invokes the callback only when the state changes | 5 |
+| Total | | 17 |
+
+The tests include normal values, boundary values, circular-buffer overwriting and ordering, crying and noise classification, equal classification scores, crying-state transitions, repeated states, and an empty callback.
+
+### Native Testing
+
+The unit tests are currently executed using PlatformIO's native environment. This allows the hardware-independent processing logic to be compiled and tested directly on the development computer without requiring an ESP32-S3.
+
+The native testing environment is configured in `platformio.ini` as follows:
+
+```ini
+[env:native]
+platform = native
+test_framework = unity
+test_build_src = no
+build_flags = -std=c++17
+```
+
+The tests are executed using:
+
+```bash
+pio test -e native
+```
+
+### Test Results
+
+The native unit test execution completed successfully:
+
+```text
+Environment: native
+Test suite:  test_audio
+Status:      PASSED
+Test cases:  17
+Succeeded:   17
+Failed:      0
+Duration:    2.442 seconds
+```
+
+All 17 of 17 unit tests passed.
+
+### Test Scope
+
+The current unit tests verify hardware-independent application logic. Hardware-dependent components such as the INMP441 microphone, ESP-SR Audio Front-End (AFE), FreeRTOS task execution, Edge Impulse model inference, ESP RainMaker communication, and physical ESP32-S3 behavior are outside the scope of the current native unit tests.
+
+Testing on the actual ESP32-S3 hardware may be performed separately as part of embedded testing and functional verification.
 
 ## Static Code Analysis
 
@@ -269,7 +338,7 @@ The reported issues were corrected as follows:
 
 ### Clang-Tidy
 
-The firmware was also analyzed using Clang-Tidy. One of the relevant findings was:
+The firmware was also analyzed using Clang-Tidy. An initial relevant finding was:
 
 ```text
 include\AppMem.hpp:10: [medium:warning] constructor does not initialize these fields: m_periodic_timer [cppcoreguidelines-pro-type-member-init,hicpp-member-init]
@@ -279,7 +348,29 @@ The issue was corrected as follows:
 
 - Uninitialized `AppMem::m_periodic_timer` — The private timer handle was initialized directly to `nullptr`, giving it a defined initial value before it is assigned a timer handle.
 
-After applying the fixes, the static code analysis was run again to verify the changes.
+Additional Clang-Tidy warnings were reviewed but did not require changes to the firmware. These included checks related to variable initialization, magic numbers, pointer arithmetic, ownership conventions, constant array indexing, and non-const global variables. These checks were suppressed because they did not match the implementation requirements or coding approach used by the project.
+
+The final static analysis configuration was:
+
+```ini
+check_tool = 
+  cppcheck
+  clangtidy
+
+check_flags =
+  cppcheck: --enable=all
+  cppcheck: --suppress=*:*edge-impulse-sdk/*
+  cppcheck: --suppress=*:*model-parameters/*
+  cppcheck: --suppress=*:*managed_components/*
+  cppcheck: --suppress=missingInclude
+  cppcheck: --suppress=missingIncludeSystem
+
+  clangtidy: --checks=-*,bugprone-*,clang-analyzer-*,performance-*,portability-*,cppcoreguidelines-*,-cppcoreguidelines-pro-type-member-init,-cppcoreguidelines-init-variables,-cppcoreguidelines-avoid-magic-numbers,-cppcoreguidelines-pro-bounds-pointer-arithmetic,-cppcoreguidelines-owning-memory,-cppcoreguidelines-pro-bounds-constant-array-index,-cppcoreguidelines-avoid-non-const-global-variables
+
+check_skip_packages = yes
+```
+
+The remaining enabled checks focus the analysis on potential bugs, compiler static-analysis findings, performance issues, portability issues, and applicable C++ Core Guidelines while excluding checks that were reviewed and considered unnecessary for this firmware.
 
 ## Functional Verification
 Test setup: clear baby-cry recordings from YouTube played near the device, run for about one hour. Distance was varied from directly at the microphone out to 360 cm (about 3.6 m). Further tests used background sounds and crowd noise, in different rooms.
