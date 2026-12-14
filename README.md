@@ -409,7 +409,6 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Audio tasks start only if audio init succeeds | Keeps the firmware from crashing or running into other problems. |
 | Reused an existing Edge Impulse model instead of training one | The goal was to run ML on an ESP32-S3 without having to train a model first. The model can be trained further. |
 | Edge Impulse model compiled into the firmware | Avoids the delay of loading a model from an external or online source. Classification needs no internet. It also leaves room to add local components, wired to the board or on a local wireless link, that work without the internet either. |
-| Use the model-defined confidence threshold (`EI_CLASSIFIER_THRESHOLD`) | Prevents low-confidence crying classifications from triggering a detection without hardcoding the threshold in the application code. |
 
 ## Limitations
 - Detection works without the internet, but the result is only reported through RainMaker, which needs the internet. There is no local alert yet.
