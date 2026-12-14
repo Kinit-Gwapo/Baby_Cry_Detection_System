@@ -335,14 +335,10 @@ namespace app
 
                 if (status == EI_IMPULSE_OK)
                 {
-                    const int result_idx =
-                        audio_utils::select_classification(
-                            result.classification,
-                            EI_CLASSIFIER_LABEL_COUNT
-                        );
-
                     const bool crying_detected =
-                        (result_idx == CRYING_IDX && result.classification[CRYING_IDX].value >= EI_CLASSIFIER_THRESHOLD);
+                        audio_utils::is_crying(
+                            result.classification, EI_CLASSIFIER_LABEL_COUNT, CRYING_IDX, EI_CLASSIFIER_THRESHOLD
+                        );
 
                     audio_utils::update_crying_state(
                         crying_detected,

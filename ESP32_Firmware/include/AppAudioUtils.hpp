@@ -67,6 +67,20 @@ namespace app::audio_utils
         return result_idx;
     }
 
+    template <typename Classification>
+    inline bool is_crying(
+        const Classification *classification,
+        size_t label_count,
+        int crying_idx,
+        float threshold)
+    {
+        const int result_idx =
+            select_classification(classification, label_count);
+
+        return result_idx == crying_idx &&
+               classification[crying_idx].value >= threshold;
+    }
+
     inline void update_crying_state(
         bool crying_detected,
         bool &crying,

@@ -198,6 +198,91 @@ void test_equal_classification_scores(void)
     );
 }
 
+void test_crying_above_threshold(void)
+{
+    const classification_t classification[] = {
+        {0.8f},
+        {0.2f}
+    };
+
+    TEST_ASSERT_TRUE(
+        is_crying(
+            classification,
+            2,
+            0,
+            0.6f
+        )
+    );
+}
+
+void test_crying_at_threshold(void)
+{
+    const classification_t classification[] = {
+        {0.6f},
+        {0.4f}
+    };
+
+    TEST_ASSERT_TRUE(
+        is_crying(
+            classification,
+            2,
+            0,
+            0.6f
+        )
+    );
+}
+
+void test_crying_below_threshold(void)
+{
+    const classification_t classification[] = {
+        {0.59f},
+        {0.41f}
+    };
+
+    TEST_ASSERT_FALSE(
+        is_crying(
+            classification,
+            2,
+            0,
+            0.6f
+        )
+    );
+}
+
+void test_crying_highest_but_below_threshold(void)
+{
+    const classification_t classification[] = {
+        {0.55f},
+        {0.45f}
+    };
+
+    TEST_ASSERT_FALSE(
+        is_crying(
+            classification,
+            2,
+            0,
+            0.6f
+        )
+    );
+}
+
+void test_noise_above_threshold(void)
+{
+    const classification_t classification[] = {
+        {0.2f},
+        {0.8f}
+    };
+
+    TEST_ASSERT_FALSE(
+        is_crying(
+            classification,
+            2,
+            0,
+            0.6f
+        )
+    );
+}
+
 /* -------------------------------------------------------------------------- */
 /* Crying State and Callback                                                  */
 /* -------------------------------------------------------------------------- */
@@ -319,6 +404,12 @@ static int run_tests(void)
     RUN_TEST(test_crying_classification);
     RUN_TEST(test_noise_classification);
     RUN_TEST(test_equal_classification_scores);
+
+    RUN_TEST(test_crying_above_threshold);
+    RUN_TEST(test_crying_at_threshold);
+    RUN_TEST(test_crying_below_threshold);
+    RUN_TEST(test_crying_highest_but_below_threshold);
+    RUN_TEST(test_noise_above_threshold);
 
     RUN_TEST(test_crying_started);
     RUN_TEST(test_crying_continued);
