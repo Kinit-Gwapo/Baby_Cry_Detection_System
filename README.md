@@ -161,7 +161,6 @@ ESP32_Smart-Baby-Monitor/
     ├── dependencies.lock
     ├── include/
     │   ├── AppAudio.hpp        # audio capture, AFE, classification
-    │   ├── AppAudioUtils.hpp   # hardware-independent audio and classification utilities
     │   ├── AppDriver.hpp       # NVS and network start
     │   ├── AppMem.hpp          # heap logging
     │   └── AppRmaker.hpp       # RainMaker node, device, parameter
@@ -171,13 +170,14 @@ ESP32_Smart-Baby-Monitor/
     │   └── idf_component.yml  # component dependencies
     ├── lib/
     ├── test/
-    │   └── test_audio/
-    │       └── test_main.cpp   # native unit tests
     ├── managed_components/  # downloaded by the build (includes inmp441)
     ├── .pio/                # PlatformIO build output
     ├── .vscode/
     └── .gitignore
 ```
+
+The separate testing branch contains `include/AppAudioUtils.hpp` and `test/test_audio/test_main.cpp`, which are used for native unit testing.
+
 `inmp441.hpp` is not part of this repository. It comes from the `thewesdev/inmp441` component, which `idf_component.yml` adds to `managed_components/` during the build.
 
 ## Getting Started
@@ -248,7 +248,7 @@ Settings are in `sdkconfig.defaults`:
 
 Unit testing is implemented using the Unity testing framework through PlatformIO. The tests focus on the core audio-processing logic that can be tested independently from the ESP32-S3 hardware and ESP-IDF components.
 
-The testable audio-processing logic is separated into `AppAudioUtils.hpp`, allowing the same functions used by the firmware to be tested directly without duplicating their implementation inside the test code.
+The audio-processing logic was extracted into `AppAudioUtils.hpp` in a separate testing branch to allow hardware-independent unit testing. The main branch retains the original firmware structure, including equivalent classification and confidence-threshold logic.
 
 The unit tests are located in:
 
@@ -318,6 +318,8 @@ Native unit testing is considered sufficient for the scope of this project becau
 Embedded unit testing on the actual ESP32-S3 is optional and may be performed for additional verification. Hardware-dependent components, such as the INMP441 microphone, ESP-SR AFE, FreeRTOS task execution, Edge Impulse model inference, and ESP RainMaker communication, are evaluated separately through functional verification.
 
 This approach avoids unnecessary duplication of tests while keeping the testing process simple and maintainable.
+
+Since unit testing is maintained in a separate branch, changes to the production audio-processing logic must also be reflected in the testing branch to keep the test results relevant to the production firmware.
 
 ## Static Code Analysis
 
