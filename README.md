@@ -136,7 +136,7 @@ L/R is wired to GND, which selects the left channel on the INMP441. The driver r
 | `INMP441 Sensor` (driver) | Not pinned | 1 | 2048 | Continuous | Reads one block from I²S and sends it to the driver queue |
 | `feedTask` | 0 | 5 | 8192 | Continuous (waits for a block) | Takes a block from the driver queue, converts 32-bit samples to 16-bit, feeds the AFE |
 | `detectTask` | 1 | 5 | 4096 | Per AFE fetch | Fetches cleaned audio, skips invalid results, writes it to the ring buffer, copies it to the feature buffer once the buffer is full |
-| `actionTask` | 1 | 5 | 4096 | 1000 ms | Copies the features, runs the classifier, calls the callback on a state change. Exits if the model sample count is not 16000 or the model has fewer than 2 labels |
+| `actionTask` | 1 | 5 | 4096 | 1000 ms | Copies the features, runs the classifier, checks whether `crying` is the highest-scoring class and meets the 0.6 confidence threshold, then calls the callback when the crying state changes. Exits if the model sample count is not 16000 or the model has fewer than 2 labels. |
 
 ## Inter-Task Communication
 - `INMP441 Sensor` task to `feedTask`: a queue inside the `inmp441` driver. Each item is one block (512 samples, 2048 bytes). The queue holds 4 blocks (`INMP441_QUEUE_LENGTH`), about 128 ms of audio. `feedTask` waits until a block is available. The sensor task waits if the queue is full.
@@ -160,16 +160,19 @@ ESP32_Smart-Baby-Monitor/
     ├── partition.csv
     ├── dependencies.lock
     ├── include/
-    │   ├── AppAudio.hpp     # audio capture, AFE, classification
-    │   ├── AppDriver.hpp    # NVS and network start
-    │   ├── AppMem.hpp       # heap logging
-    │   └── AppRmaker.hpp    # RainMaker node, device, parameter
+    │   ├── AppAudio.hpp        # audio capture, AFE, classification
+    │   ├── AppAudioUtils.hpp   # hardware-independent audio and classification utilities
+    │   ├── AppDriver.hpp       # NVS and network start
+    │   ├── AppMem.hpp          # heap logging
+    │   └── AppRmaker.hpp       # RainMaker node, device, parameter
     ├── src/
     │   ├── main.cpp         # startup
     │   ├── CMakeLists.txt   # build rules
     │   └── idf_component.yml  # component dependencies
     ├── lib/
-    ├── test/                # empty
+    ├── test/
+    │   └── test_audio/
+    │       └── test_main.cpp   # native unit tests
     ├── managed_components/  # downloaded by the build (includes inmp441)
     ├── .pio/                # PlatformIO build output
     ├── .vscode/
@@ -304,6 +307,7 @@ Test cases:  22
 Succeeded:   22
 Failed:      0
 Duration:    12.136 seconds
+```
 
 All 22 of 22 unit tests passed.
 
@@ -401,7 +405,7 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Callback between `AppAudio` and `AppRmaker` | Each class does one job: `AppAudio` handles audio and classification, and `AppRmaker` handles RainMaker. The callback connects them, so the audio code does not depend on RainMaker. This keeps the code modular and readable. |
 | Report only when the state changes | Avoids repeated updates and alerts to RainMaker. The serial monitor also only shows output when the state changes. |
 | Classify once per second | Reads the incoming audio in a predictable size and keeps the buffer from filling up. One second matches the model's 1-second input window (16000 samples at 16 kHz). |
-| Any label other than label 0 counts as not crying | The model has only two labels: `crying` and `noise`. |
+| Crying requires label 0 with confidence at or above `EI_CLASSIFIER_THRESHOLD` | The model has two labels, `crying` and `noise`. A crying result is accepted only when `crying` has the highest classification score and its confidence is at least 0.6. |
 | Audio tasks start only if audio init succeeds | Keeps the firmware from crashing or running into other problems. |
 | Reused an existing Edge Impulse model instead of training one | The goal was to run ML on an ESP32-S3 without having to train a model first. The model can be trained further. |
 | Edge Impulse model compiled into the firmware | Avoids the delay of loading a model from an external or online source. Classification needs no internet. It also leaves room to add local components, wired to the board or on a local wireless link, that work without the internet either. |
