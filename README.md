@@ -10,7 +10,7 @@ The model is a clone of an existing Edge Impulse project. It was not retrained f
 ## Features
 - I²S audio capture from an INMP441 microphone
 - ESP-SR AFE preprocessing (type: VC, mode: low cost)
-- On-device classification with an Edge Impulse model built into the firmware (label 0 = crying)
+- On-device classification with an Edge Impulse model built into the firmware (label 0 = crying), using the model-defined confidence threshold of 0.6.
 - Classification once per second on a 16000-sample window
 - RainMaker read-only "Baby crying" toggle and a "crying" alert
 - Pairing with a QR code and Bluetooth LE, with MAC-based proof of possession
@@ -50,6 +50,11 @@ Startup order in `app_main`: memory print, driver init, RainMaker init, audio in
 | Classifier | Keras classification, quantized to int8, compiled with the EON Compiler |
 | Tensor arena size | 36851 |
 | Edge Impulse Studio version | 1.98.2 |
+| Confidence threshold | 0.6 (`EI_CLASSIFIER_THRESHOLD`) |
+| Performance calibration | Disabled |
+| Slices per model window | 4 |
+| Samples per slice | 4000 |
+| Inference method | Full-window classification (`run_classifier()`) |
 
 **Model results (from the original project)**
 | Item | Value |
@@ -252,7 +257,7 @@ test/
 
 ### Test Coverage
 
-The `test_audio` test suite contains 17 test cases covering the following functions:
+The `test_audio` test suite contains 22 test cases covering the following functions:
 
 | Function | Purpose | Test Cases |
 |---|---|---:|
@@ -261,10 +266,11 @@ The `test_audio` test suite contains 17 test cases covering the following functi
 | `append_sample()` | Adds samples to the circular audio buffer and handles overwriting | 1 |
 | `copy_ordered_samples()` | Copies circular-buffer samples in chronological order | 1 |
 | `select_classification()` | Selects the classification result with the highest confidence value | 3 |
+| `is_crying()` | Determines whether crying is the highest-scoring class and meets the confidence threshold | 5 |
 | `update_crying_state()` | Updates the crying state and invokes the callback only when the state changes | 5 |
-| Total | | 17 |
+| Total | | 22 |
 
-The tests include normal values, boundary values, circular-buffer overwriting and ordering, crying and noise classification, equal classification scores, crying-state transitions, repeated states, and an empty callback.
+The tests include normal values, boundary values, circular-buffer overwriting and ordering, crying and noise classification, equal classification scores, confidence values above, at, and below the classifier threshold, crying-state transitions, repeated states, and an empty callback.
 
 ### Native Testing
 
@@ -294,23 +300,24 @@ The native unit test execution completed successfully:
 Environment: native
 Test suite:  test_audio
 Status:      PASSED
-Test cases:  17
-Succeeded:   17
+Test cases:  22
+Succeeded:   22
 Failed:      0
-Duration:    2.442 seconds
-```
+Duration:    12.136 seconds
 
-All 17 of 17 unit tests passed.
+All 22 of 22 unit tests passed.
 
 ### Test Scope
 
-The current unit tests verify hardware-independent application logic. Hardware-dependent components such as the INMP441 microphone, ESP-SR Audio Front-End (AFE), FreeRTOS task execution, Edge Impulse model inference, ESP RainMaker communication, and physical ESP32-S3 behavior are outside the scope of the current native unit tests.
+Native unit testing is considered sufficient for the scope of this project because the core application logic is hardware-independent and can be tested directly on the development computer.
 
-Testing on the actual ESP32-S3 hardware may be performed separately as part of embedded testing and functional verification.
+Embedded unit testing on the actual ESP32-S3 is optional and may be performed for additional verification. Hardware-dependent components, such as the INMP441 microphone, ESP-SR AFE, FreeRTOS task execution, Edge Impulse model inference, and ESP RainMaker communication, are evaluated separately through functional verification.
+
+This approach avoids unnecessary duplication of tests while keeping the testing process simple and maintainable.
 
 ## Static Code Analysis
 
-Static code analysis was performed using **Cppcheck** and **Clang-Tidy** through PlatformIO to identify potential programming errors and code-quality issues in the firmware without executing the program. External libraries and generated components were excluded so that the analysis focused on the project's own source code.
+Static code analysis was performed using Cppcheck and Clang-Tidy through PlatformIO to identify potential programming errors and code-quality issues in the firmware without executing the program. External libraries and generated components were excluded so that the analysis focused on the project's own source code.
 
 The analysis was executed using:
 
@@ -398,13 +405,12 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Audio tasks start only if audio init succeeds | Keeps the firmware from crashing or running into other problems. |
 | Reused an existing Edge Impulse model instead of training one | The goal was to run ML on an ESP32-S3 without having to train a model first. The model can be trained further. |
 | Edge Impulse model compiled into the firmware | Avoids the delay of loading a model from an external or online source. Classification needs no internet. It also leaves room to add local components, wired to the board or on a local wireless link, that work without the internet either. |
+| Use the model-defined confidence threshold (`EI_CLASSIFIER_THRESHOLD`) | Prevents low-confidence crying classifications from triggering a detection without hardcoding the threshold in the application code. |
 
 ## Limitations
 - Detection works without the internet, but the result is only reported through RainMaker, which needs the internet. There is no local alert yet.
 - The accuracy figures come from the original project's data and were not measured on this device.
 - The model was not retrained or tuned for this device's microphone and AFE setup.
-- The result is the class with the highest score. The model metadata defines a threshold of 0.6 (`EI_CLASSIFIER_THRESHOLD`), but the app code does not use it.
-- There is no smoothing, so one wrong result changes the state.
 - If an I²S read fails, the driver's sensor task logs an error and retries immediately, with no delay. A timeout error already waits up to 50 ms.
 - If audio init fails, the audio tasks do not start. The device still runs RainMaker, but it cannot detect crying.
 - If the model sample count is not 16000, `actionTask` logs an error and exits. The other tasks keep running.
@@ -412,11 +418,12 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 - The partition table has only a `factory` app partition and no OTA partitions, so firmware cannot be updated over the air.
 - Verification used recordings played through a speaker (YouTube). It was not tested with a real infant.
 - Higher-pitched speech (a head voice rather than a chest voice), from both female and male speakers, was occasionally detected as crying. While the pitch stayed high, every classification (once per second) returned "crying".
+- The classifier uses a confidence threshold of 0.6. However, high-confidence incorrect classifications may still trigger false detections.
+- There is no classification smoothing, so a single incorrect result that meets the detection criteria can change the crying state.
 
 ## Future Improvements
 - Retrain the model with recordings of higher-pitched speech labeled `noise`, then repeat the false-detection test.
-- Apply the classifier threshold (`EI_CLASSIFIER_THRESHOLD`, 0.6) so uncertain results are not counted as crying.
-- Add smoothing: require several consecutive "crying" results before changing the state. This helps with isolated wrong windows, but not with sustained ones like the speech above.
+- Add classification smoothing to reduce isolated false detections. However, this may not prevent sustained incorrect classifications.
 - Keep RAM and PSRAM usage as low as possible.
 
 <div align="center">
