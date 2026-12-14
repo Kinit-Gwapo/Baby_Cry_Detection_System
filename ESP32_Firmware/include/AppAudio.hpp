@@ -345,7 +345,7 @@ namespace app
                         }
                     }
 
-                    bool crying_detected = (result_idx == CRYING_IDX);
+                    bool crying_detected = (result_idx == CRYING_IDX && result.classification[CRYING_IDX].value >= EI_CLASSIFIER_THRESHOLD);
 
                     if (crying_detected != obj->m_crying)
                     {
