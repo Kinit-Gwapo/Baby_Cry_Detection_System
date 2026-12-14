@@ -18,6 +18,8 @@
 #include "esp_afe_sr_models.h"
 #include "inmp441.hpp"
 
+#include "AppAudioUtils.hpp"
+
 namespace app
 {
     class AppAudio
@@ -171,7 +173,7 @@ namespace app
             for (size_t i = 0; i < MIC_BLOCK_SIZE; ++i)
             {
                 afe_buffer[buffer_index++] =
-                    static_cast<int16_t>(obj->m_mic_buffer[i] >> 16);
+                    audio_utils::convert_sample(obj->m_mic_buffer[i]);
 
                 if (buffer_index == audio_chunksize)
                 {
@@ -226,26 +228,25 @@ namespace app
 
                 for (int i = 0; i < afe_chunksize; ++i)
                 {
-                    obj->m_audio_buffer_ptr %= AUDIO_BUFFER_SIZE;
-
-                    obj->m_audio_buffer[obj->m_audio_buffer_ptr++] =
-                        static_cast<float>(res->data[i]);
-
-                    if (obj->m_samples_filled < AUDIO_BUFFER_SIZE)
-                    {
-                        obj->m_samples_filled++;
-                    }
+                    audio_utils::append_sample(
+                        obj->m_audio_buffer,
+                        AUDIO_BUFFER_SIZE,
+                        obj->m_audio_buffer_ptr,
+                        obj->m_samples_filled,
+                        static_cast<float>(res->data[i])
+                    );
                 }
 
-                if (obj->m_samples_filled >= AUDIO_BUFFER_SIZE)
+                if (audio_utils::buffer_ready(
+                        obj->m_samples_filled,
+                        AUDIO_BUFFER_SIZE))
                 {
-                    for (int i = 0; i < AUDIO_BUFFER_SIZE; ++i)
-                    {
-                        obj->m_features[i] =
-                            obj->m_audio_buffer[
-                                (obj->m_audio_buffer_ptr + i) % AUDIO_BUFFER_SIZE
-                            ];
-                    }
+                    audio_utils::copy_ordered_samples(
+                        obj->m_audio_buffer,
+                        obj->m_features,
+                        AUDIO_BUFFER_SIZE,
+                        obj->m_audio_buffer_ptr
+                    );
                 }
             }
         }
@@ -334,28 +335,20 @@ namespace app
 
                 if (status == EI_IMPULSE_OK)
                 {
-                    int result_idx = 0;
+                    const int result_idx =
+                        audio_utils::select_classification(
+                            result.classification,
+                            EI_CLASSIFIER_LABEL_COUNT
+                        );
 
-                    for (uint16_t i = 1; i < EI_CLASSIFIER_LABEL_COUNT; ++i)
-                    {
-                        if (result.classification[i].value >
-                            result.classification[result_idx].value)
-                        {
-                            result_idx = i;
-                        }
-                    }
+                    const bool crying_detected =
+                        (result_idx == CRYING_IDX);
 
-                    bool crying_detected = (result_idx == CRYING_IDX);
-
-                    if (crying_detected != obj->m_crying)
-                    {
-                        if (obj->m_crying_fn)
-                        {
-                            obj->m_crying_fn(crying_detected);
-                        }
-
-                        obj->m_crying = crying_detected;
-                    }
+                    audio_utils::update_crying_state(
+                        crying_detected,
+                        obj->m_crying,
+                        obj->m_crying_fn
+                    );
                 }
                 else
                 {
