@@ -399,6 +399,8 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Cry stops | Toggle turns off | Turned off |
 | Higher-pitched speech (head voice rather than chest voice) | No change | Occasional false detections, with both female and male speakers, lasting as long as the high pitch continued |
 
+**Note:** The functional verification results above were obtained before the model-defined confidence threshold of 0.6 was implemented. Although the threshold logic has been verified through native unit testing, functional verification has not yet been repeated on the ESP32-S3 with the updated firmware. Therefore, the effect of the threshold on actual crying detection and false detections has not yet been established.
+
 ## Engineering Decisions
 | Decision | Reason |
 |---|---|
