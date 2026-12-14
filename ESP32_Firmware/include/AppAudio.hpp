@@ -342,7 +342,7 @@ namespace app
                         );
 
                     const bool crying_detected =
-                        (result_idx == CRYING_IDX);
+                        (result_idx == CRYING_IDX && result.classification[CRYING_IDX].value >= EI_CLASSIFIER_THRESHOLD);
 
                     audio_utils::update_crying_state(
                         crying_detected,
