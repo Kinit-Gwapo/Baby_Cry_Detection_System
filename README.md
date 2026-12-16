@@ -24,8 +24,18 @@ The main focus of this project is machine learning.
 - Prepare microphone audio for the model (ESP-SR AFE and a rolling 1-second window).
 
 ## System Architecture
-```
-INMP441 -> I²S -> driver task -> queue -> feedTask -> ESP-SR AFE -> detectTask -> shared buffer -> actionTask -> Edge Impulse -> RainMaker
+```mermaid
+flowchart TD
+    mic["INMP441 microphone"] -->|I²S| driver["Driver task"]
+    driver --> queue["Queue: 512-sample blocks"]
+    queue --> feed["feedTask"]
+    feed --> afe["ESP-SR AFE"]
+    afe --> detect["detectTask"]
+    detect --> buffer["Shared feature buffer (mutex protected)"]
+    buffer --> action["actionTask: once per second"]
+    action --> model["Edge Impulse classification"]
+    model -->|Crying state changes| callback["AppAudio callback"]
+    callback --> rmaker["AppRmaker::update() → ESP RainMaker"]
 ```
 
 The `inmp441` driver reads the microphone in its own task and passes blocks of 512 samples to `feedTask` through a queue.
