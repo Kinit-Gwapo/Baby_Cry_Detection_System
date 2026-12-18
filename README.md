@@ -160,10 +160,8 @@ The microphone's L/R pin is wired to GND to select the left channel. The ESP32 p
 GPIO 2 is a strapping pin on the classic ESP32. If the board has trouble booting or flashing, check its external wiring.
 
 <div align="center">
-
-<img width="487" height="810" alt="Circuit Diagram" src="https://github.com/user-attachments/assets/7665e614-f60e-4428-abf9-f31ae09f1a03" />
-
-*Previous ESP32-S3 circuit diagram, retained for replacement. Use the pin table above for the current wiring.*
+    
+<img width="516" height="846" alt="Circuit Diagram - Classic ESP32" src="https://github.com/user-attachments/assets/c4e8f9bd-0ae6-4c02-9527-110f7df17da1" />
 
 </div>
 
