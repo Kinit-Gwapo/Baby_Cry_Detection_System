@@ -30,6 +30,8 @@ flowchart TD
     next --> capture
 ```
 
+<div align="center">
+
 | Application class | Responsibility |
 |---|---|
 | `AppDriver` | NVS initialization and Wi-Fi provisioning or connection |
@@ -38,6 +40,8 @@ flowchart TD
 | `AppMem` | Internal heap monitoring |
 
 The callback passed to `AppAudio` in `main.cpp` connects audio detection to `AppRmaker::update()` without coupling the two classes.
+
+</div>
 
 ### Startup Sequence
 
@@ -50,6 +54,8 @@ The callback passed to `AppAudio` in `main.cpp` connects audio detection to `App
 Application audio and heap reporting remain inactive during initial provisioning. Network startup does not explicitly wait for MQTT, so its connection can overlap audio capture.
 
 ### Edge Impulse Model
+
+<div align="center">
 
 The model is compiled into the firmware from `tflite-model/`; no runtime download or separate model partition is required.
 
@@ -69,7 +75,11 @@ The model is compiled into the firmware from `tflite-model/`; no runtime downloa
 
 The four 4,000-sample slices defined in the metadata are unused in regular inference.
 
+</div>
+
 ### Model Performance
+
+<div align="center">
 
 The original model was cloned without retraining. Its reported training and accuracy figures are:
 
@@ -87,11 +97,15 @@ Edge Impulse Studio estimates for the **Espressif ESP-EYE (ESP32 at 240 MHz)**, 
 | RAM | 27.8 KB | 30.7 KB | 30.7 KB |
 | Flash | — | 62.2 KB | — |
 
+</div>
+
 These are Studio estimates for the selected impulse, not the total memory or latency of the application. The actual ESP32 boot log reports a CPU frequency of 160 MHz. The first successful full-window inference in the preliminary hardware log took 371 ms.
 
 ## Hardware / Software
 
 ### Hardware
+
+<div align="center">
 
 | Part | Notes |
 |---|---|
@@ -100,7 +114,11 @@ These are Studio estimates for the selected impulse, not the total memory or lat
 
 The PlatformIO board definition is `esp32dev`.
 
+</div>
+
 ### Software
+
+<div align="center">
 
 | Item | Version or configuration |
 |---|---|
@@ -116,9 +134,13 @@ The PlatformIO board definition is `esp32dev`.
 | QR code | `espressif/qrcode: "^0.2.0"` |
 | Edge Impulse SDK | Local C++ library export, Studio 1.98.2 |
 
+</div>
+
 Versions are dependency constraints from `src/idf_component.yml`; resolved versions are recorded in `dependencies.lock`, when present. ESP-SR and external microphone drivers are no longer required.
 
 ## Pin Configuration
+
+<div align="center">
 
 The pins are defined directly in `AppAudio.hpp`, not in `sdkconfig.defaults`.
 
@@ -131,6 +153,8 @@ The pins are defined directly in `AppAudio.hpp`, not in `sdkconfig.defaults`.
 | VDD | 3.3 V |
 | GND | GND |
 
+</div>
+
 The ESP32 supplies both I²S clocks; no output or external master clock is configured. GPIO 2 is a strapping pin, so external wiring can affect boot or flashing.
 
 <div align="center">
@@ -140,6 +164,8 @@ The ESP32 supplies both I²S clocks; no output or external master clock is confi
 </div>
 
 ### Audio Settings
+
+<div align="center">
 
 | Setting | Value |
 |---|---|
@@ -152,6 +178,8 @@ The ESP32 supplies both I²S clocks; no output or external master clock is confi
 | DMA descriptors | 4 |
 | Samples per model window | 16,000 signed 16-bit mono samples |
 | PCM storage | Eight allocations of 2,000 samples (4,000 bytes each) |
+
+</div>
 
 The firmware extracts the left slot, shifts the 32-bit samples right by 16 bits and converts PCM to floats only when requested by the Edge Impulse signal callback.
 
@@ -233,6 +261,8 @@ RainMaker factory credentials should be preserved during firmware updates. Flash
 
 ### SDK Configuration
 
+<div align="center">
+
 | Setting | Value |
 |---|---|
 | SPI flash | 4 MB, DIO, 40 MHz |
@@ -243,9 +273,13 @@ RainMaker factory credentials should be preserved during firmware updates. Flash
 | BTC task stack | 8,192 bytes |
 | RainMaker factory partition | `fctry` |
 
+</div>
+
 `sdkconfig.defaults` stores the required settings. The generated `sdkconfig.esp32dev` can be excluded from version control if the defaults reproduce the configuration. The dependency lockfile preserves resolved versions.
 
 ### Partition Table
+
+<div align="center">
 
 | Name | Type | Subtype | Offset | Size |
 |---|---|---|---|---|
@@ -253,6 +287,8 @@ RainMaker factory credentials should be preserved during firmware updates. Flash
 | `phy_init` | data | phy | `0xf000` | 4 KiB |
 | `factory` | app | factory | `0x10000` | 4,008 KiB (`0x3ea000`) |
 | `fctry` | data | nvs | `0x3fa000` | 24 KiB |
+
+</div>
 
 The `factory` partition holds the firmware and model, while `fctry` stores RainMaker factory data. The layout fills the 4 MiB flash and has no separate model or OTA app partition.
 
@@ -271,6 +307,8 @@ Migration from the ESP32-S3 requires the classic ESP32 defaults and a clean buil
 
 ### Earlier ESP32-S3 vs. Classic ESP32
 
+<div align="center">
+
 | Memory | Earlier ESP32-S3 (approx.) | Classic ESP32 (measured) |
 |---|---:|---:|
 | SPI flash capacity | 16 MB | 4 MB |
@@ -279,9 +317,13 @@ Migration from the ESP32-S3 requires the classic ESP32 defaults and a clean buil
 | Internal RAM used between inferences | About 200 KB | 206,248 bytes (201.4 KiB) |
 | Internal RAM free between inferences | About 100 KB | 79,968 bytes (78.1 KiB) |
 
+</div>
+
 The ESP32-S3 values are approximate observations; the classic ESP32 values come from a preliminary serial log before the test refactor. The comparison measures the complete applications, not the model alone.
 
 ### Internal Heap on the Classic ESP32
+
+<div align="center">
 
 `AppMem` measures internal, byte-addressable heap memory using `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
 
@@ -296,9 +338,13 @@ The ESP32-S3 values are approximate observations; the classic ESP32 values come 
 | Largest free block between inferences | 43,008 bytes (42 KiB) |
 | Minimum free heap reported since boot | 15,996 bytes (15.6 KiB) |
 
+</div>
+
 The boot log also listed an approximately 11 KiB IRAM heap region. The monitored heap is not a measurement of instruction RAM, total SRAM or model-only allocations.
 
 ### Audio Memory
+
+<div align="center">
 
 | Allocation | Size |
 |---|---:|
@@ -307,6 +353,8 @@ The boot log also listed an approximately 11 KiB IRAM heap region. The monitored
 | DMA payload (4 × 2,048 bytes) | 8,192 bytes |
 | Audio task stack | 12,288 bytes |
 | Subtotal | 54,528 bytes |
+
+</div>
 
 The subtotal excludes allocator overhead, DMA descriptors, driver structures, inference and networking allocations. Segmented PCM avoids a single contiguous 32,000-byte allocation.
 
@@ -322,6 +370,8 @@ Unity 2.6.1 tests the production functions in `AppAudioUtils.hpp` on the develop
 
 ### Test Coverage
 
+<div align="center">
+
 | Function | Purpose | Test cases |
 |---|---|---:|
 | `convert_sample()` | Converts 32-bit microphone samples to signed 16-bit PCM | 6 |
@@ -331,6 +381,8 @@ Unity 2.6.1 tests the production functions in `AppAudioUtils.hpp` on the develop
 | `is_crying()` | Applies the threshold and compares confidence scores | 8 |
 | `update_crying_state()` | Updates the state before callback invocation and notifies only on changes | 5 |
 | **Total** | | **34** |
+
+</div>
 
 ### Native Testing
 
@@ -374,11 +426,15 @@ pio check -e esp32dev
 
 ### Results
 
+<div align="center">
+
 | Tool | Status | High | Medium | Low | Duration |
 |---|---|---:|---:|---:|---:|
 | Cppcheck | PASSED | 0 | 0 | 0 | 38.514 s |
 | Clang-Tidy | PASSED | 0 | 2 | 0 | 6.746 s |
 | **Total** | **PASSED** | **0** | **2** | **0** | **45.260 s** |
+
+</div>
 
 Cppcheck reported no defects. Clang-Tidy reported two medium-severity warnings in `AppAudioUtils.hpp`:
 
@@ -395,6 +451,8 @@ Both warnings concern potentially swappable arguments, not confirmed incorrect c
 **Status: Controlled verification of the updated firmware is pending.**
 
 ### Preliminary Classic ESP32 Hardware Run
+
+<div align="center">
 
 A serial log recorded before the utility refactor provided the following preliminary hardware results:
 
@@ -414,6 +472,8 @@ A serial log recorded before the utility refactor provided the following prelimi
 | Discarded audio windows | 2 during startup; classification recovered |
 | Memory behavior | Free heap returned to about 80 KB between inference cycles |
 
+</div>
+
 Example serial output:
 
 ```text
@@ -432,6 +492,8 @@ The log confirms inference and reporting code paths, not phone alert delivery or
 
 The earlier ESP32-S3 was tested for approximately one hour using recorded cries, distances up to 3.6 m, different rooms and background noise. Its results predate the 0.6 confidence threshold. The same tests remain pending on the classic ESP32.
 
+<div align="center">
+
 | Test | Expected result | Previous ESP32-S3 | Classic ESP32 |
 |---|---|---|---|
 | Recorded cry near the microphone | Crying status on; alert raised | Detected | Pending |
@@ -445,7 +507,11 @@ The earlier ESP32-S3 was tested for approximately one hour using recorded cries,
 | Extended operation and reconnection | No persistent inference or memory failures | Not documented | Pending |
 | RainMaker status and alert delivery | Status and alerts received in the app | Not independently documented | Pending |
 
+</div>
+
 ## Engineering Decisions
+
+<div align="center">
 
 | Decision | Reason |
 |---|---|
@@ -455,6 +521,8 @@ The earlier ESP32-S3 was tested for approximately one hour using recorded cries,
 | Larger Bluetooth callback task stack | Addresses the observed `BTC_TASK` stack overflow during BLE authentication. |
 | Delayed audio startup | Reduces memory contention during initial provisioning. |
 | Shared utility functions | Keeps native tests aligned with production behavior. |
+
+</div>
 
 ## Limitations
 
