@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2022-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -15,6 +15,7 @@
 #include "platform.h"
 
 #include "esp_event.h"
+#include "mqtt_config.h"
 #include "mqtt_client.h"
 #include "mqtt_msg.h"
 #ifdef MQTT_PROTOCOL_5
@@ -55,15 +56,21 @@ extern "C" {
 # define MQTT_API_UNLOCK(c)        xSemaphoreGiveRecursive(c->api_lock)
 #endif /* MQTT_USE_API_LOCKS */
 
+#define MQTT_OUTBOX_LOCK(c)        xSemaphoreTakeRecursive(c->outbox_lock, portMAX_DELAY)
+#define MQTT_OUTBOX_UNLOCK(c)      xSemaphoreGiveRecursive(c->outbox_lock)
+#ifdef MQTT_PROTOCOL_5
+#define MQTT5_STATE_LOCK(c)        xSemaphoreTakeRecursive(c->mqtt5_state_lock, portMAX_DELAY)
+#define MQTT5_STATE_UNLOCK(c)      xSemaphoreGiveRecursive(c->mqtt5_state_lock)
+#endif
+
+typedef struct mqtt_connection {
+    mqtt_message_t outbound_message;
+    mqtt_connect_info_t information;
+} mqtt_connection_t;
+
 typedef struct mqtt_state {
-    uint8_t *in_buffer;
-    int in_buffer_length;
-    size_t message_length;
-    size_t in_buffer_read_len;
     mqtt_connection_t connection;
-    uint16_t pending_msg_id;
-    int pending_msg_type;
-    int pending_publish_qos;
+    mqtt_message_t inbound_message;
 } mqtt_state_t;
 
 typedef struct {
@@ -114,14 +121,18 @@ typedef enum {
 } mqtt_client_state_t;
 
 struct esp_mqtt_client {
-    esp_transport_list_handle_t transport_list;
-    esp_transport_handle_t transport;
+    struct {
+        esp_transport_list_handle_t list;
+        esp_transport_handle_t handle;
+    } transport;
     mqtt_config_storage_t *config;
     mqtt_state_t  mqtt_state;
     _Atomic mqtt_client_state_t state;
-    uint64_t refresh_connection_tick;
-    int64_t keepalive_tick;
-    uint64_t reconnect_tick;
+    struct {
+        uint64_t refresh_connection;
+        uint64_t keepalive;
+        uint64_t reconnect;
+    } tick;
 #ifdef MQTT_PROTOCOL_5
     mqtt5_config_storage_t *mqtt5_config;
     uint16_t send_publish_packet_count; // This is for MQTT v5.0 flow control
@@ -134,7 +145,13 @@ struct esp_mqtt_client {
     outbox_handle_t outbox;
     EventGroupHandle_t status_bits;
     SemaphoreHandle_t  api_lock;
+    SemaphoreHandle_t  outbox_lock;
+#ifdef MQTT_PROTOCOL_5
+    SemaphoreHandle_t  mqtt5_state_lock;
+#endif
+    _Atomic uint16_t   last_message_id;
     TaskHandle_t       task_handle;
+    atomic_bool        task_running;
 #if MQTT_EVENT_QUEUE_SIZE > 1
     atomic_int         queued_events;
 #endif

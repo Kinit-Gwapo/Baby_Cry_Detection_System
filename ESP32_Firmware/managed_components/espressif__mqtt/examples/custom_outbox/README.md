@@ -6,7 +6,7 @@
 
 This example is a slightly modified version of the tcp example to show how to configure a custom outbox.
 This example connects to the broker URI selected using `idf.py menuconfig` (using mqtt tcp transport) and as a demonstration subscribes/unsubscribes and send a message on certain topic.
-(Please note that the public broker is maintained by the community so may not be always available, for details please see this [disclaimer](https://iot.eclipse.org/getting-started/#sandboxes))
+(Please note that the public broker is maintained by the community so may not be always available, for details please visit http://test.mosquitto.org)
 
 Note: If the URI equals `FROM_STDIN` then the broker address is read from stdin upon application startup (used for testing)
 
@@ -25,6 +25,12 @@ for the details on how to do it.
 For the sake of this example the customized outbox implements the same functionalits of the regular but using C++ as a language. 
 
 The implementation uses [C++ Polymorphic memory resources]() to control memory allocations and limit the usage of the memory. 
+
+ESP-MQTT serializes all calls into the outbox, so an implementation does not need its own locking.
+`outbox_enqueue()` must keep existing item handles and data pointers valid, because the MQTT task may be
+transmitting a stored message while another task enqueues. Appending to a `std::deque` or a linked list
+satisfies this; a `std::vector` that reallocates does not. Keep outbox functions short and do not call
+client APIs from them.
 
 ## How to use example
 

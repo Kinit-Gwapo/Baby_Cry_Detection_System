@@ -81,7 +81,8 @@ static int esp_rmaker_get_tlv_length(const uint8_t *buf, int buflen, uint8_t typ
     int curlen = 0;
     int val_len = 0;
     bool found = false;
-    while (buflen > 0) {
+    /* Each TLV needs at least the type and length bytes */
+    while (buflen >= 2) {
         if (buf[curlen] == type) {
             uint8_t len = buf[curlen + 1];
             if ((buflen - len) < 2) {
@@ -120,7 +121,8 @@ static int esp_rmaker_get_value_from_tlv(const uint8_t *buf, int buflen, uint8_t
     int curlen = 0;
     int val_len = 0;
     bool found = false;
-    while (buflen > 0) {
+    /* Each TLV needs at least the type and length bytes */
+    while (buflen >= 2) {
         if (buf[curlen] == type) {
             uint8_t len = buf[curlen + 1];
             if ((val_size < len) || ((buflen - len) < 2)) {
@@ -355,7 +357,8 @@ esp_err_t esp_rmaker_cmd_response_handler(const void *input, size_t input_len, v
     esp_rmaker_cmd_ctx_t cmd_ctx = {0};
 
     /* Read request id, user role and command, since these are mandatory fields */
-    esp_rmaker_get_value_from_tlv(input, input_len, ESP_RMAKER_TLV_TYPE_REQ_ID, &cmd_ctx.req_id, sizeof(cmd_ctx.req_id));
+    /* Leave room for the NULL terminator */
+    esp_rmaker_get_value_from_tlv(input, input_len, ESP_RMAKER_TLV_TYPE_REQ_ID, &cmd_ctx.req_id, REQ_ID_LEN);
     esp_rmaker_get_value_from_tlv(input, input_len, ESP_RMAKER_TLV_TYPE_USER_ROLE, &cmd_ctx.user_role, sizeof(cmd_ctx.user_role));
     uint8_t cmd_buf[2] = {0};
     esp_rmaker_get_value_from_tlv(input, input_len, ESP_RMAKER_TLV_TYPE_CMD, cmd_buf, sizeof(cmd_buf));
@@ -492,8 +495,8 @@ esp_err_t esp_rmaker_cmd_resp_parse_response(const void *response, size_t respon
         ESP_LOGE(TAG, "NULL response. Cannot parse.");
         return ESP_ERR_INVALID_ARG;
     }
-    char req_id[REQ_ID_LEN] = {0};
-    if (esp_rmaker_get_value_from_tlv(response, response_len, ESP_RMAKER_TLV_TYPE_REQ_ID, req_id, sizeof(req_id)) > 0) {
+    char req_id[REQ_ID_LEN + 1] = {0};
+    if (esp_rmaker_get_value_from_tlv(response, response_len, ESP_RMAKER_TLV_TYPE_REQ_ID, req_id, REQ_ID_LEN) > 0) {
         ESP_LOGI(TAG, "RESP: Request Id: %s", req_id);
     }
 
@@ -506,11 +509,12 @@ esp_err_t esp_rmaker_cmd_resp_parse_response(const void *response, size_t respon
 
     uint8_t status;
     if (esp_rmaker_get_value_from_tlv(response, response_len, ESP_RMAKER_TLV_TYPE_STATUS, &status, sizeof(status)) > 0) {
-        ESP_LOGI(TAG, "RESP: Status: %" PRIu8 ": %s", status, cmd_status[status]);
+        bool known = (status < (sizeof(cmd_status) / sizeof(cmd_status[0]))) && cmd_status[status];
+        ESP_LOGI(TAG, "RESP: Status: %" PRIu8 ": %s", status, known ? cmd_status[status] : "Unknown");
     }
 
     char resp_data[200];
-    int resp_size = esp_rmaker_get_value_from_tlv(response, response_len, ESP_RMAKER_TLV_TYPE_DATA, resp_data, sizeof(resp_data));
+    int resp_size = esp_rmaker_get_value_from_tlv(response, response_len, ESP_RMAKER_TLV_TYPE_DATA, resp_data, sizeof(resp_data) - 1);
     if (resp_size > 0) {
         resp_data[resp_size] = 0;
         ESP_LOGI(TAG, "RESP: Data: %s", resp_data);

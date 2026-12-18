@@ -78,8 +78,8 @@ typedef enum {
 typedef struct {
     /** Command id */
     uint16_t cmd;
-    /** Request id */
-    char req_id[REQ_ID_LEN];
+    /** Request id (NULL terminated, up to REQ_ID_LEN characters) */
+    char req_id[REQ_ID_LEN + 1];
     /** User Role */
     uint8_t user_role;
     /** Timestamp (epoch seconds). 0 if not present in the command. */

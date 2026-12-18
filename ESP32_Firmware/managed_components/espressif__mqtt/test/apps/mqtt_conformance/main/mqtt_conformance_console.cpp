@@ -21,6 +21,12 @@
 #include "esp_log.h"
 #include "mqtt_conformance.hpp"
 
+#if CONFIG_ESP_GCOV_ENABLE
+extern "C" {
+#include "esp_gcov.h"
+}
+#endif
+
 namespace
 {
 
@@ -145,6 +151,17 @@ int do_stop(int argc, char **argv)
     return 0;
 }
 
+int do_get_state(int argc, char **argv)
+{
+    if (!client_available()) {
+        return 1;
+    }
+
+    auto state = esp_mqtt_client_get_state(command_context.mqtt_client);
+    ESP_LOGI(TAG, "CLIENT_STATE=%d", static_cast<int>(state));
+    return 0;
+}
+
 int do_disconnect(int argc, char **argv)
 {
     (void)argc;
@@ -192,6 +209,7 @@ int do_destroy(int argc, char **argv)
                                      conformance_mqtt_event_handler);
     esp_mqtt_client_destroy(command_context.mqtt_client);
     command_context.mqtt_client = nullptr;
+    command_context.publish_property = {};
     command_context.subscribe_property = {};
     command_context.subscribe_share_name.clear();
     ESP_LOGI(TAG, "mqtt client for tests destroyed");
@@ -286,6 +304,18 @@ int do_publish(int argc, char **argv)
     return 0;
 }
 
+#if CONFIG_ESP_GCOV_ENABLE
+int do_gcov_dump(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    ESP_LOGI(TAG, "GCOV dump waiting for host");
+    esp_gcov_dump();
+    ESP_LOGI(TAG, "GCOV dump complete");
+    return 0;
+}
+#endif
+
 void register_commands()
 {
     init_args.b64 = arg_str1(nullptr, nullptr, "<base64_json>", "JSON config blob (base64-encoded)");
@@ -324,6 +354,15 @@ void register_commands()
         .help = "Stop mqtt client",
         .hint = nullptr,
         .func = &do_stop,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+    const esp_console_cmd_t get_state = {
+        .command = "get_state",
+        .help = "Print current MQTT client connection state as CLIENT_STATE=<N>",
+        .hint = nullptr,
+        .func = &do_get_state,
         .argtable = nullptr,
         .func_w_context = nullptr,
         .context = nullptr,
@@ -394,16 +433,31 @@ void register_commands()
         .func_w_context = nullptr,
         .context = nullptr,
     };
+#if CONFIG_ESP_GCOV_ENABLE
+    const esp_console_cmd_t gcov_dump = {
+        .command = "gcov",
+        .help = "Dump coverage data through OpenOCD",
+        .hint = nullptr,
+        .func = &do_gcov_dump,
+        .argtable = nullptr,
+        .func_w_context = nullptr,
+        .context = nullptr,
+    };
+#endif
     ESP_ERROR_CHECK(esp_console_cmd_register(&init));
     ESP_ERROR_CHECK(esp_console_cmd_register(&config_cmd));
     ESP_ERROR_CHECK(esp_console_cmd_register(&start));
     ESP_ERROR_CHECK(esp_console_cmd_register(&stop));
+    ESP_ERROR_CHECK(esp_console_cmd_register(&get_state));
     ESP_ERROR_CHECK(esp_console_cmd_register(&disconnect));
     ESP_ERROR_CHECK(esp_console_cmd_register(&reconnect));
     ESP_ERROR_CHECK(esp_console_cmd_register(&destroy));
     ESP_ERROR_CHECK(esp_console_cmd_register(&subscribe));
     ESP_ERROR_CHECK(esp_console_cmd_register(&unsubscribe));
     ESP_ERROR_CHECK(esp_console_cmd_register(&publish));
+#if CONFIG_ESP_GCOV_ENABLE
+    ESP_ERROR_CHECK(esp_console_cmd_register(&gcov_dump));
+#endif
 }
 
 } // namespace

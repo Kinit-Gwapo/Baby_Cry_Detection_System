@@ -1,6 +1,6 @@
 dependencies:
   espressif/network_provisioning:
-    version: ~1.4.0
+    version: ^1.4.0
   espressif/qrcode:
     version: '*'
   idf:
@@ -11,7 +11,7 @@ documentation: https://github.com/espressif/esp-rainmaker/tree/master/examples/c
 issues: https://github.com/espressif/esp-rainmaker/issues
 repository: git://github.com/espressif/esp-rainmaker.git
 repository_info:
-  commit_sha: 338462752be076dc938c84136af8436271e8735d
+  commit_sha: 3b306ee254c5cd865ec70309af3e31ae5486fe76
   path: examples/common/rmaker_app_network
 url: https://github.com/espressif/esp-rainmaker/tree/master/examples/common/rmaker_app_network
-version: 1.5.1
+version: 1.6.0
