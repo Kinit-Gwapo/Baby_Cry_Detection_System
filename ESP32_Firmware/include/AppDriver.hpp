@@ -22,7 +22,7 @@ namespace app
 
         void start()
         {
-            app_network_start(POP_TYPE_MAC);
+            ESP_ERROR_CHECK(app_network_start(POP_TYPE_MAC));
         }
     };
 }
