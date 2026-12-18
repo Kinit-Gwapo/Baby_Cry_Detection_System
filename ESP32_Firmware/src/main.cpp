@@ -5,32 +5,30 @@
 
 namespace
 {
-    app::AppAudio app_audio;
-    app::AppDriver app_driver;
-    app::AppMem app_mem;
-    app::AppRmaker app_rmaker;
+    app::AppAudio audio;
+    app::AppDriver driver;
+    app::AppMem mem;
+    app::AppRmaker rainmaker;
 }
 
 extern "C" void app_main(void)
 {
-    app_mem.print();
-    app_driver.init();
-    app_rmaker.init();
+    driver.init();
+    rainmaker.init();
+    rainmaker.start();
 
-    const bool audio_ready = app_audio.init([](bool crying) { app_rmaker.update(crying); });
-    
-    app_mem.print();
-    app_rmaker.start();
-    app_driver.start();
+    // Wait for provisioning and network connection.
+    driver.start();
 
-    if (audio_ready)
+    mem.print();
+
+    if (!audio.init([](bool state) {
+        rainmaker.update(state);
+    }) || !audio.start())
     {
-        app_audio.start();
-    }
-    else
-    {
-        ESP_LOGE("app_main", "Audio initialization failed; audio tasks will not start.");
+        ESP_LOGE("main", "Audio initialization failed.");
     }
 
-    app_mem.monitor();
+    mem.print();
+    mem.monitor();
 }

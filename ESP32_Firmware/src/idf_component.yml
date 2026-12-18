@@ -1,17 +1,6 @@
 dependencies:
-  idf: ">=5.1"
+  idf: ">=6.1,<6.2"
   espressif/esp-dsp: "^1.8.2"
   espressif/esp_rainmaker: "*"
-  espressif/esp-sr: "*"
-  espressif/esp_codec_dev: "*"
-  hardware_driver:
-    git: https://github.com/espressif/esp-skainet.git
-    path: components/hardware_driver
-    version: master
-  sr_ringbuf:
-    git: https://github.com/espressif/esp-skainet.git
-    path: components/sr_ringbuf
-    version: master
   espressif/qrcode: "^0.2.0"
-  thewesdev/inmp441: "^0.0.3"
   espressif/rmaker_app_network: "^1.5.1"
