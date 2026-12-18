@@ -29,7 +29,7 @@ foreach(skip IN ITEMS
     "/tensorflow/lite/kernels/custom/tree_ensemble_classifier.cc"
     "/ESP-NN/test_app/"
     "/ESP-NN/tests/"
-    "/ESP-NN/src/common/esp_nn_multiply_by_quantized_mult_esp32s3.S"
+    "/ESP-NN/.*esp32(s[0-9]+|p[0-9]+|c[0-9]+|h[0-9]+)"
     "/porting/espressif/esp-dsp/.*")
     list(FILTER ei_sources EXCLUDE REGEX "${skip}")
 endforeach()
@@ -58,11 +58,6 @@ idf_component_register(
         "${EDGE_IMPULSE_DIR}/porting/espressif/ESP-NN/tests/include"
 
     REQUIRES
-        esp_hal_lcd
-        hardware_driver
-        sr_ringbuf
-        espressif__esp-sr
-        espressif__esp_codec_dev
         espressif__esp-dsp
         espressif__rmaker_app_network
 )
@@ -83,4 +78,9 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-error=uninitialized
     -Wno-deprecated-declarations
     -fno-if-conversion
+)
+
+set_source_files_properties(
+    "${EDGE_IMPULSE_DIR}/tensorflow/lite/micro/kernels/gather.cc"
+    PROPERTIES COMPILE_OPTIONS "-O0"
 )
