@@ -6,6 +6,7 @@
 
 # ESP-IDF Component Manager
 managed_components/
+dependencies.lock
 
 # ESP-IDF Configuration
 sdkconfig.esp32dev
