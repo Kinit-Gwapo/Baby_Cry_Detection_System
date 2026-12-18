@@ -6,3 +6,6 @@
 
 # ESP-IDF Component Manager
 managed_components/
+
+# ESP-IDF Configuration
+sdkconfig.esp32dev
