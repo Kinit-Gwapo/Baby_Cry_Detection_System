@@ -248,7 +248,7 @@ CMake checks for the three Edge Impulse directories at the repository root befor
 The firmware is built from the `ESP32_Firmware` folder using PlatformIO:
 
 ```bash
-git clone https://github.com/Kinit-Gwapo/ESP32_Smart-Baby-Monitor.git
+git clone https://github.com/Kinit-Gwapo/Baby_Cry_Detection_System.git
 cd ESP32_Smart-Baby-Monitor/ESP32_Firmware
 pio run -e esp32dev
 pio run -e esp32dev -t upload
