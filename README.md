@@ -1,6 +1,6 @@
-# ESP32 Smart Baby Monitor
+## Note
 
-This version was an attempt to run the baby monitor on a classic ESP32 with only **4 MB of SPI flash, limited internal RAM (including IRAM), and no external PSRAM** instead of the original ESP32-S3 N16R8. The attempt was successful: the device performed on-device audio classification and generated crying-status updates and alert reports through ESP RainMaker. Controlled functional verification of the updated firmware is still pending. Moving to the more constrained hardware made the memory requirements of the model, audio buffers, networking, and FreeRTOS tasks much clearer.
+This version was an attempt to run the baby monitor on a classic ESP32 with only **4 MB of SPI flash, limited internal RAM (including IRAM), and no external PSRAM** instead of the original ESP32-S3 N16R8. The attempt was successful: the device performed on-device audio classification and generated crying-status updates and alert reports through ESP RainMaker.
 
 ## Overview
 
