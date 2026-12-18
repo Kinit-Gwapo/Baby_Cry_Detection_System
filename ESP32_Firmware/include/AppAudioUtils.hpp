@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 
 namespace app::audio_utils
@@ -11,74 +11,62 @@ namespace app::audio_utils
         return static_cast<int16_t>(sample >> 16);
     }
 
-    inline void append_sample(
-        float *buffer,
-        int buffer_size,
-        int &buffer_ptr,
-        int &samples_filled,
-        float sample)
+    inline bool valid_audio_read(
+        bool succeeded,
+        size_t bytes_read,
+        size_t expected_bytes,
+        uint32_t initial_overflow,
+        uint32_t current_overflow)
     {
-        buffer_ptr %= buffer_size;
-
-        buffer[buffer_ptr++] = sample;
-
-        if (samples_filled < buffer_size)
-        {
-            samples_filled++;
-        }
+        return succeeded &&
+               bytes_read == expected_bytes &&
+               initial_overflow == current_overflow;
     }
 
-    inline bool buffer_ready(
-        int samples_filled,
-        int buffer_size)
+    template <size_t ChunkSamples, size_t TotalSamples,
+              size_t Channels = 2, size_t Slot = 0, typename Storage>
+    inline size_t append_frames(
+        Storage &pcm,
+        size_t used,
+        const int32_t *mic,
+        size_t frames)
     {
-        return samples_filled >= buffer_size;
-    }
+        static_assert(ChunkSamples > 0 && TotalSamples > 0);
+        static_assert(Slot < Channels);
 
-    inline void copy_ordered_samples(
-        const float *buffer,
-        float *destination,
-        int buffer_size,
-        int buffer_ptr)
-    {
-        for (int i = 0; i < buffer_size; ++i)
+        for (size_t i = 0; i < frames && used < TotalSamples; ++i)
         {
-            destination[i] =
-                buffer[(buffer_ptr + i) % buffer_size];
-        }
-    }
-
-    template <typename Classification>
-    inline int select_classification(
-        const Classification *classification,
-        size_t label_count)
-    {
-        int result_idx = 0;
-
-        for (size_t i = 1; i < label_count; ++i)
-        {
-            if (classification[i].value >
-                classification[result_idx].value)
-            {
-                result_idx = i;
-            }
+            pcm[used / ChunkSamples][used % ChunkSamples] =
+                convert_sample(mic[i * Channels + Slot]);
+            ++used;
         }
 
-        return result_idx;
+        return used;
     }
 
-    template <typename Classification>
-    inline bool is_crying(
-        const Classification *classification,
-        size_t label_count,
-        int crying_idx,
-        float threshold)
+    template <size_t ChunkSamples, size_t TotalSamples, typename Storage>
+    inline int read_samples(
+        const Storage &pcm,
+        size_t offset,
+        size_t length,
+        float *destination)
     {
-        const int result_idx =
-            select_classification(classification, label_count);
+        static_assert(ChunkSamples > 0 && TotalSamples > 0);
+        if (offset > TotalSamples || length > TotalSamples - offset)
+            return -1;
 
-        return result_idx == crying_idx &&
-               classification[crying_idx].value >= threshold;
+        for (size_t i = 0; i < length; ++i)
+        {
+            const size_t index = offset + i;
+            destination[i] = pcm[index / ChunkSamples][index % ChunkSamples];
+        }
+
+        return 0;
+    }
+
+    inline bool is_crying(float cry, float noise, float threshold)
+    {
+        return cry >= threshold && cry > noise;
     }
 
     inline void update_crying_state(
@@ -88,12 +76,9 @@ namespace app::audio_utils
     {
         if (crying_detected != crying)
         {
-            if (callback)
-            {
-                callback(crying_detected);
-            }
-
             crying = crying_detected;
+            if (callback)
+                callback(crying_detected);
         }
     }
 }

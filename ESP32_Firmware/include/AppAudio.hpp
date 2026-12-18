@@ -13,6 +13,7 @@
 #include "edge-impulse-sdk/classifier/ei_run_classifier.h"
 #include "driver/i2s_std.h"
 #include "esp_attr.h"
+#include "AppAudioUtils.hpp"
 
 namespace app {
 class AppAudio {
@@ -81,8 +82,8 @@ class AppAudio {
         while (used < N) {
             size_t bytes_read = 0;
             err = i2s_channel_read(rx, mic.get(), MicBytes, &bytes_read, 1000);
-            if (err != ESP_OK || bytes_read != MicBytes ||
-                overflow_count() != initial_overflow) {
+            if (!audio_utils::valid_audio_read(err == ESP_OK, bytes_read,
+                    MicBytes, initial_overflow, overflow_count())) {
                 ESP_LOGW("audio", "Discarded audio window: err=%d, bytes=%u",
                          int(err), unsigned(bytes_read));
                 valid = false;
@@ -92,11 +93,8 @@ class AppAudio {
                 --discard;
                 continue;
             }
-            for (size_t i = 0; i < Frames && used < N; ++i) {
-                pcm[used / ChunkSamples][used % ChunkSamples] =
-                    static_cast<int16_t>(mic[i * Channels + LeftSlot] >> 16);
-                ++used;
-            }
+            used = audio_utils::append_frames<ChunkSamples, N, Channels, LeftSlot>(
+                pcm, used, mic.get(), Frames);
         }
         const auto stop = i2s_channel_disable(rx);
         if (stop != ESP_OK) {
@@ -115,12 +113,8 @@ class AppAudio {
         signal_t signal{};
         signal.total_length = N;
         signal.get_data = [&a](size_t offset, size_t length, float *out) -> int {
-            if (offset > N || length > N - offset) return -1;
-            for (size_t i = 0; i < length; ++i) {
-                const size_t index = offset + i;
-                out[i] = a.pcm[index / ChunkSamples][index % ChunkSamples];
-            }
-            return 0;
+            return audio_utils::read_samples<ChunkSamples, N>(
+                a.pcm, offset, length, out);
         };
 
         for (;;) {
@@ -155,13 +149,11 @@ class AppAudio {
                     result.classification[0].value * 100.0f,
                     result.classification[1].value * 100.0f);
 
-            const float score = result.classification[0].value;
-            const bool next = score >= float(EI_CLASSIFIER_THRESHOLD) &&
-                              score > result.classification[1].value;
-            if (next != a.crying) {
-                a.crying = next;
-                if (a.notify) a.notify(next);
-            }
+            const bool next = audio_utils::is_crying(
+                result.classification[0].value,
+                result.classification[1].value,
+                float(EI_CLASSIFIER_THRESHOLD));
+            audio_utils::update_crying_state(next, a.crying, a.notify);
 
             // Give idle and network tasks a scheduling opportunity.
             vTaskDelay(1);
