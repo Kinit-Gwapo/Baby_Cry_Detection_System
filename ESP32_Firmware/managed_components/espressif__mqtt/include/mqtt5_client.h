@@ -8,6 +8,7 @@
 #define _MQTT5_CLIENT_H_
 
 #include "mqtt_client.h"
+#include "mqtt_common.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,11 +79,6 @@ typedef enum mqtt5_reason_code_t {
 typedef __attribute__((deprecated)) esp_mqtt5_reason_code_t esp_mqtt5_error_reason_code_t;
 
 /**
- *  MQTT5 user property handle
- */
-typedef struct mqtt5_user_property_list_t *mqtt5_user_property_handle_t;
-
-/**
  *  MQTT5 protocol connect properties and will properties configuration, more details refer to MQTT5 protocol document section 3.1.2.11 and 3.3.2.3
  */
 typedef struct {
@@ -105,58 +101,6 @@ typedef struct {
     mqtt5_user_property_handle_t
     will_user_property;  /*!< The handle for will message user property, call function esp_mqtt5_client_set_user_property to set it */
 } esp_mqtt5_connection_property_config_t;
-
-/**
- *  MQTT5 protocol publish properties configuration, more details refer to MQTT5 protocol document section 3.3.2.3
- */
-typedef struct {
-    bool payload_format_indicator;               /*!< This value is to indicator publish message payload format */
-    uint32_t message_expiry_interval;            /*!< The time interval that message expiry */
-    uint16_t topic_alias;                        /*!< An integer value to identify the topic instead of using topic name string */
-    const char *response_topic;                  /*!< Topic name for a response message */
-    const char *correlation_data;                /*!< Binary data for receiver to match the response message */
-    uint16_t correlation_data_len;               /*!< The length of correlation data */
-    const char
-    *content_type;                    /*!< This value is to indicator publish message content type, use a MIME content type string */
-    mqtt5_user_property_handle_t
-    user_property;  /*!< The handle for user property, call function esp_mqtt5_client_set_user_property to set it */
-} esp_mqtt5_publish_property_config_t;
-
-/**
- *  MQTT5 protocol subscribe properties configuration, more details refer to MQTT5 protocol document section 3.8.2.1
- */
-typedef struct {
-    uint16_t subscribe_id;                       /*!< A variable byte represents the identifier of the subscription */
-    bool no_local_flag;                          /*!< Subscription Option to allow that server publish message that client sent */
-    bool retain_as_published_flag;               /*!< Subscription Option to keep the retain flag as published option */
-    uint8_t retain_handle;                       /*!< Subscription Option to handle retain option */
-    bool is_share_subscribe;                     /*!< Whether subscribe is a shared subscription */
-    const char
-    *share_name;                      /*!< The name of shared subscription which is a part of $share/{share_name}/{topic} */
-    mqtt5_user_property_handle_t
-    user_property;  /*!< The handle for user property, call function esp_mqtt5_client_set_user_property to set it */
-} esp_mqtt5_subscribe_property_config_t;
-
-/**
- *  MQTT5 protocol unsubscribe properties configuration, more details refer to MQTT5 protocol document section 3.10.2.1
- */
-typedef struct {
-    bool is_share_subscribe;                     /*!< Whether subscribe is a shared subscription */
-    const char
-    *share_name;                      /*!< The name of shared subscription which is a part of $share/{share_name}/{topic} */
-    mqtt5_user_property_handle_t
-    user_property;  /*!< The handle for user property, call function esp_mqtt5_client_set_user_property to set it */
-} esp_mqtt5_unsubscribe_property_config_t;
-
-/**
- *  MQTT5 protocol disconnect properties configuration, more details refer to MQTT5 protocol document section 3.14.2.2
- */
-typedef struct {
-    uint32_t session_expiry_interval;            /*!< The interval time of session expiry */
-    uint8_t disconnect_reason;                   /*!< The reason that connection disconnect, refer to mqtt5_error_reason_code */
-    mqtt5_user_property_handle_t
-    user_property;  /*!< The handle for user property, call function esp_mqtt5_client_set_user_property to set it */
-} esp_mqtt5_disconnect_property_config_t;
 
 /**
  *  MQTT5 server response properties from CONNACK (section 3.2.2.3)
@@ -195,23 +139,16 @@ typedef struct {
 } esp_mqtt5_event_property_t;
 
 /**
- *  MQTT5 protocol for user property
- */
-typedef struct {
-    const char *key;                       /*!< Item key name */
-    const char *value;                     /*!< Item value string */
-} esp_mqtt5_user_property_item_t;
-
-/**
  * @brief Set MQTT5 client connect property configuration
  *
- * @param client            mqtt client handle
- * @param connect_property  connect property
+ * @param client            mqtt client handle, must not be NULL
+ * @param connect_property  connect property, must not be NULL
  *
- * @return ESP_ERR_NO_MEM if failed to allocate
- *         ESP_ERR_INVALID_ARG on wrong initialization
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_NO_MEM if failed to allocate
+ *         - ESP_ERR_INVALID_ARG if client or connect_property is NULL
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client,
                                                 const esp_mqtt5_connection_property_config_t *connect_property);
@@ -219,15 +156,20 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
 /**
  * @brief Set MQTT5 client publish property configuration
  *
- * This API will not store the publish property, it is one-time configuration.
- * Before call `esp_mqtt_client_publish` to publish data, call this API to set publish property if have
+ * This API stages a borrowed property pointer for one successful publish or enqueue serialization by the
+ * calling task. The property and all referenced data must remain valid until then. A call from the same task
+ * replaces its staged pointer. Publish or enqueue calls from another task proceed without this property and do
+ * not consume it. The owner task must not terminate before consuming the property; otherwise the slot remains
+ * reserved until client destruction. Reuse of a terminated task's handle cannot currently be detected.
  *
- * @param client            mqtt client handle
- * @param property          publish property
+ * @param client            mqtt client handle, must not be NULL
+ * @param property          publish property, must not be NULL
  *
- * @return ESP_ERR_INVALID_ARG on wrong initialization
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_INVALID_ARG if client or property is NULL
+ *         - ESP_ERR_INVALID_STATE if another task owns the staged publish property
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_publish_property(esp_mqtt5_client_handle_t client,
                                                 const esp_mqtt5_publish_property_config_t *property);
@@ -235,15 +177,20 @@ esp_err_t esp_mqtt5_client_set_publish_property(esp_mqtt5_client_handle_t client
 /**
  * @brief Set MQTT5 client subscribe property configuration
  *
- * This API will not store the subscribe property, it is one-time configuration.
- * Before call `esp_mqtt_client_subscribe` to subscribe topic, call this API to set subscribe property if have
+ * This API stages a borrowed property pointer for one successful subscribe serialization by the calling task.
+ * The property and all referenced data must remain valid until then. A call from the same task replaces its
+ * staged pointer. Subscribe calls from another task proceed without this property and do not consume it. The
+ * owner task must not terminate before consuming the property; otherwise the slot remains reserved until client
+ * destruction. Reuse of a terminated task's handle cannot currently be detected.
  *
- * @param client            mqtt client handle
- * @param property          subscribe property
+ * @param client            mqtt client handle, must not be NULL
+ * @param property          subscribe property, must not be NULL
  *
- * @return ESP_ERR_INVALID_ARG on wrong initialization
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_INVALID_ARG if client or property is NULL
+ *         - ESP_ERR_INVALID_STATE if another task owns the staged subscribe property
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_subscribe_property(esp_mqtt5_client_handle_t client,
                                                   const esp_mqtt5_subscribe_property_config_t *property);
@@ -251,15 +198,20 @@ esp_err_t esp_mqtt5_client_set_subscribe_property(esp_mqtt5_client_handle_t clie
 /**
  * @brief Set MQTT5 client unsubscribe property configuration
  *
- * This API will not store the unsubscribe property, it is one-time configuration.
- * Before call `esp_mqtt_client_unsubscribe` to unsubscribe topic, call this API to set unsubscribe property if have
+ * This API stages a borrowed property pointer for one successful unsubscribe serialization by the calling task.
+ * The property and all referenced data must remain valid until then. A call from the same task replaces its
+ * staged pointer. Unsubscribe calls from another task proceed without this property and do not consume it. The
+ * owner task must not terminate before consuming the property; otherwise the slot remains reserved until client
+ * destruction. Reuse of a terminated task's handle cannot currently be detected.
  *
- * @param client            mqtt client handle
- * @param property          unsubscribe property
+ * @param client            mqtt client handle, must not be NULL
+ * @param property          unsubscribe property, must not be NULL
  *
- * @return ESP_ERR_INVALID_ARG on wrong initialization
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_INVALID_ARG if client or property is NULL
+ *         - ESP_ERR_INVALID_STATE if another task owns the staged unsubscribe property
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_unsubscribe_property(esp_mqtt5_client_handle_t client,
                                                     const esp_mqtt5_unsubscribe_property_config_t *property);
@@ -270,13 +222,14 @@ esp_err_t esp_mqtt5_client_set_unsubscribe_property(esp_mqtt5_client_handle_t cl
  * This API will not store the disconnect property, it is one-time configuration.
  * Before call `esp_mqtt_client_disconnect` to disconnect connection, call this API to set disconnect property if have
  *
- * @param client            mqtt client handle
- * @param property          disconnect property
+ * @param client            mqtt client handle, must not be NULL
+ * @param property          disconnect property, must not be NULL
  *
- * @return ESP_ERR_NO_MEM if failed to allocate
- *         ESP_ERR_INVALID_ARG on wrong initialization
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_NO_MEM if failed to allocate
+ *         - ESP_ERR_INVALID_ARG if client or property is NULL
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_disconnect_property(esp_mqtt5_client_handle_t client,
                                                    const esp_mqtt5_disconnect_property_config_t *property);
@@ -292,9 +245,10 @@ esp_err_t esp_mqtt5_client_set_disconnect_property(esp_mqtt5_client_handle_t cli
  * @param item                     array of user property data (eg. {{"var","val"},{"other","2"}})
  * @param item_num                 number of items in user property data
  *
- * @return ESP_ERR_NO_MEM if failed to allocate
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_NO_MEM if failed to allocate
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_set_user_property(mqtt5_user_property_handle_t *user_property,
                                              esp_mqtt5_user_property_item_t item[], uint8_t item_num);
@@ -310,9 +264,10 @@ esp_err_t esp_mqtt5_client_set_user_property(mqtt5_user_property_handle_t *user_
  * And malloc number of count item array memory to store the user property data.
  * Please DO NOT forget the item memory, key and value point in item memory when get user property data successfully.
  *
- * @return ESP_ERR_NO_MEM if failed to allocate
- *         ESP_FAIL on fail
- *         ESP_OK on success
+ * @return
+ *         - ESP_OK on success
+ *         - ESP_ERR_NO_MEM if failed to allocate
+ *         - ESP_FAIL on fail
  */
 esp_err_t esp_mqtt5_client_get_user_property(mqtt5_user_property_handle_t user_property,
                                              esp_mqtt5_user_property_item_t *item, uint8_t *item_num);
@@ -321,7 +276,8 @@ esp_err_t esp_mqtt5_client_get_user_property(mqtt5_user_property_handle_t user_p
  * @brief Get MQTT5 client user property list count
  *
  * @param user_property            user_property handle
- * @return user property list count
+ * @return
+ *         - number of items in the user property list
  */
 uint8_t esp_mqtt5_client_get_user_property_count(mqtt5_user_property_handle_t user_property);
 

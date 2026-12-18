@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
@@ -10,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_transport.h"
+#include "mqtt_config.h"
 #include "mqtt_client.h"
 #include "mqtt_client_priv.h"
 #include "mqtt_msg.h"
@@ -17,26 +19,24 @@
 #include "mqtt_utils.h"
 
 _Static_assert(sizeof(uint64_t) == sizeof(outbox_tick_t), "mqtt-client tick type size different from outbox tick type");
-#ifdef ESP_EVENT_ANY_ID
 _Static_assert(MQTT_EVENT_ANY == ESP_EVENT_ANY_ID, "mqtt-client event enum does not match the global EVENT_ANY_ID");
-#endif
 
 static const char *TAG = "mqtt_client";
 
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
 /**
  * @brief Define of MQTT Event base
  *
  */
 ESP_EVENT_DEFINE_BASE(MQTT_EVENTS);
-#endif
 
-const static int STOPPED_BIT = (1 << 0);
-const static int RECONNECT_BIT = (1 << 1);
-const static int DISCONNECT_BIT = (1 << 2);
+static const int STOPPED_BIT = (1 << 0);
+static const int RECONNECT_BIT = (1 << 1);
+static const int DISCONNECT_BIT = (1 << 2);
+static const int STOP_REQ_BIT = (1 << 3);
 
 static esp_err_t esp_mqtt_dispatch_event(esp_mqtt_client_handle_t client);
 static esp_err_t esp_mqtt_dispatch_event_with_msgid(esp_mqtt_client_handle_t client);
+static void esp_mqtt_dispatch_keepalive_event(esp_mqtt_client_handle_t client, esp_mqtt_keepalive_kind_t kind);
 static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_ms);
 static void esp_mqtt_abort_connection(esp_mqtt_client_handle_t client);
 static esp_err_t esp_mqtt_client_ping(esp_mqtt_client_handle_t client);
@@ -80,13 +80,23 @@ static int esp_mqtt_handle_transport_read_error(int err, esp_mqtt_client_handle_
 // Reset per-message pending state before composing a new outbound control packet
 static inline void mqtt_reset_pending_message(esp_mqtt_client_handle_t client)
 {
-    client->mqtt_state.pending_msg_id = 0;
-    client->mqtt_state.pending_msg_type = 0;
-    client->mqtt_state.pending_publish_qos = 0;
+    client->mqtt_state.connection.outbound_message.id = 0;
+    client->mqtt_state.connection.outbound_message.type = 0;
+    client->mqtt_state.connection.outbound_message.qos = 0;
     client->mqtt_state.connection.outbound_message.fragmented_msg_total_length = 0;
     client->mqtt_state.connection.outbound_message.fragmented_msg_data_offset = 0;
 }
 
+#ifdef MQTT_PROTOCOL_5
+static inline void mqtt_enqueue_clear_staged_on_fail(esp_mqtt_client_handle_t client)
+{
+    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
+        MQTT5_STATE_LOCK(client);
+        esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+        MQTT5_STATE_UNLOCK(client);
+    }
+}
+#endif
 #if MQTT_ENABLE_SSL
 enum esp_mqtt_ssl_cert_key_api {
     MQTT_SSL_DATA_API_CA_CERT,
@@ -98,7 +108,7 @@ enum esp_mqtt_ssl_cert_key_api {
 static esp_err_t esp_mqtt_set_cert_key_data(esp_transport_handle_t ssl, enum esp_mqtt_ssl_cert_key_api what,
                                             const char *cert_key_data, int cert_key_len)
 {
-    char *data = (char *)cert_key_data;
+    const char *data = cert_key_data;
     int ssl_transport_api_id = what;
     int len = cert_key_len;
 
@@ -113,14 +123,6 @@ static esp_err_t esp_mqtt_set_cert_key_data(esp_transport_handle_t ssl, enum esp
         len = strlen(data);
     }
 
-#ifndef MQTT_SUPPORTED_FEATURE_DER_CERTIFICATES
-    else {
-        ESP_LOGE(TAG, "Explicit cert-/key-len is not available in IDF version %s", IDF_VER);
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-
-#endif
-
     // option to force the cert/key config to null (i.e. skip validation) when existing config updates
     if (0 == strcmp(data, "NULL")) {
         data = NULL;
@@ -128,8 +130,6 @@ static esp_err_t esp_mqtt_set_cert_key_data(esp_transport_handle_t ssl, enum esp
     }
 
     switch (ssl_transport_api_id) {
-#ifdef MQTT_SUPPORTED_FEATURE_DER_CERTIFICATES
-
     case MQTT_SSL_DATA_API_CA_CERT:
         esp_transport_ssl_set_cert_data_der(ssl, data, len);
         break;
@@ -141,7 +141,6 @@ static esp_err_t esp_mqtt_set_cert_key_data(esp_transport_handle_t ssl, enum esp
     case MQTT_SSL_DATA_API_CLIENT_KEY:
         esp_transport_ssl_set_client_key_data_der(ssl, data, len);
         break;
-#endif
 
     case MQTT_SSL_DATA_API_CA_CERT + MQTT_SSL_DATA_API_MAX:
         esp_transport_ssl_set_cert_data(ssl, data, len);
@@ -170,17 +169,12 @@ static esp_err_t esp_mqtt_set_ssl_transport_properties(esp_transport_list_handle
     if (cfg->use_global_ca_store == true) {
         esp_transport_ssl_enable_global_ca_store(ssl);
     } else if (cfg->crt_bundle_attach != NULL) {
-#ifdef MQTT_SUPPORTED_FEATURE_CERTIFICATE_BUNDLE
 #ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
         esp_transport_ssl_crt_bundle_attach(ssl, cfg->crt_bundle_attach);
 #else
         ESP_LOGE(TAG, "Certificate bundle is not enabled for mbedTLS in menuconfig");
         goto esp_mqtt_set_transport_failed;
 #endif /* CONFIG_MBEDTLS_CERTIFICATE_BUNDLE */
-#else
-        ESP_LOGE(TAG, "Certificate bundle feature is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif /* MQTT_SUPPORTED_FEATURE_CERTIFICATE_BUNDLE */
     } else {
         ESP_OK_CHECK(TAG, esp_mqtt_set_cert_key_data(ssl, MQTT_SSL_DATA_API_CA_CERT, cfg->cacert_buf, cfg->cacert_bytes),
                      goto esp_mqtt_set_transport_failed);
@@ -196,7 +190,6 @@ static esp_err_t esp_mqtt_set_ssl_transport_properties(esp_transport_list_handle
     }
 
     if (cfg->psk_hint_key) {
-#if defined(MQTT_SUPPORTED_FEATURE_PSK_AUTHENTICATION) && MQTT_ENABLE_SSL
 #ifdef CONFIG_ESP_TLS_PSK_VERIFICATION
         esp_transport_ssl_set_psk_key_hint(ssl, cfg->psk_hint_key);
 #else
@@ -204,85 +197,54 @@ static esp_err_t esp_mqtt_set_ssl_transport_properties(esp_transport_list_handle
                  "PSK authentication configured but not enabled in menuconfig: Please enable ESP_TLS_PSK_VERIFICATION option");
         goto esp_mqtt_set_transport_failed;
 #endif
-#else
-        ESP_LOGE(TAG, "PSK authentication is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     if (cfg->alpn_protos) {
-#if defined(MQTT_SUPPORTED_FEATURE_ALPN) && MQTT_ENABLE_SSL
 #if defined(CONFIG_MBEDTLS_SSL_ALPN) || defined(CONFIG_WOLFSSL_HAVE_ALPN)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-qual"
         esp_transport_ssl_set_alpn_protocol(ssl, (const char **)cfg->alpn_protos);
+#pragma GCC diagnostic pop
 #else
         ESP_LOGE(TAG,
                  "APLN configured but not enabled in menuconfig: Please enable MBEDTLS_SSL_ALPN or WOLFSSL_HAVE_ALPN option");
         goto esp_mqtt_set_transport_failed;
 #endif
-#else
-        ESP_LOGE(TAG, "APLN is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     if (cfg->skip_cert_common_name_check) {
-#if defined(MQTT_SUPPORTED_FEATURE_SKIP_CRT_CMN_NAME_CHECK) && MQTT_ENABLE_SSL
         esp_transport_ssl_skip_common_name_check(ssl);
-#else
-        ESP_LOGE(TAG, "Skip certificate common name check is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     if (cfg->common_name) {
-#if defined(MQTT_SUPPORTED_FEATURE_CRT_CMN_NAME) && MQTT_ENABLE_SSL
         esp_transport_ssl_set_common_name(ssl, cfg->common_name);
-#else
-        ESP_LOGE(TAG, "Setting expected certificate common name is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     if (cfg->use_secure_element) {
-#ifdef MQTT_SUPPORTED_FEATURE_SECURE_ELEMENT
 #ifdef CONFIG_ESP_TLS_USE_SECURE_ELEMENT
         esp_transport_ssl_use_secure_element(ssl);
 #else
         ESP_LOGE(TAG, "Secure element not enabled for esp-tls in menuconfig");
         goto esp_mqtt_set_transport_failed;
 #endif /* CONFIG_ESP_TLS_USE_SECURE_ELEMENT */
-#else
-        ESP_LOGE(TAG, "Secure element feature is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif /* MQTT_SUPPORTED_FEATURE_SECURE_ELEMENT */
     }
 
     if (cfg->ds_data != NULL) {
-#ifdef MQTT_SUPPORTED_FEATURE_DIGITAL_SIGNATURE
 #ifdef CONFIG_ESP_TLS_USE_DS_PERIPHERAL
         esp_transport_ssl_set_ds_data(ssl, cfg->ds_data);
 #else
         ESP_LOGE(TAG, "Digital Signature not enabled for esp-tls in menuconfig");
         goto esp_mqtt_set_transport_failed;
 #endif /* CONFIG_ESP_TLS_USE_DS_PERIPHERAL */
-#else
-        ESP_LOGE(TAG, "Digital Signature feature is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     if (cfg->use_ecdsa_peripheral) {
-#ifdef MQTT_SUPPORTED_FEATURE_ECDSA_PERIPHERAL
 #ifdef CONFIG_MBEDTLS_HARDWARE_ECDSA_SIGN
         esp_transport_ssl_set_client_key_ecdsa_peripheral(ssl, cfg->ecdsa_key_efuse_blk);
 #else
         ESP_LOGE(TAG, "ECDSA peripheral not enabled for esp-tls in menuconfig");
         goto esp_mqtt_set_transport_failed;
 #endif /* CONFIG_MBEDTLS_HARDWARE_ECDSA_SIGN */
-#else
-        ESP_LOGE(TAG, "ECDSA peripheral feature is not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif /* MQTT_SUPPORTED_FEATURE_ECDSA_PERIPHERAL */
     }
 
     ESP_OK_CHECK(TAG, esp_mqtt_set_cert_key_data(ssl, MQTT_SSL_DATA_API_CLIENT_CERT, cfg->clientcert_buf,
@@ -293,14 +255,9 @@ static esp_err_t esp_mqtt_set_ssl_transport_properties(esp_transport_list_handle
                  goto esp_mqtt_set_transport_failed);
 
     if (cfg->clientkey_password && cfg->clientkey_password_len) {
-#if defined(MQTT_SUPPORTED_FEATURE_CLIENT_KEY_PASSWORD) && MQTT_ENABLE_SSL
         esp_transport_ssl_set_client_key_password(ssl,
                                                   cfg->clientkey_password,
                                                   cfg->clientkey_password_len);
-#else
-        ESP_LOGE(TAG, "Password protected keys are not available in IDF version %s", IDF_VER);
-        goto esp_mqtt_set_transport_failed;
-#endif
     }
 
     return ESP_OK;
@@ -351,11 +308,21 @@ bool esp_mqtt_set_if_config(char const *const new_config, char **old_config)
 {
     if (new_config) {
         free(*old_config);
+        /* False positive: on the success path the pointer is owned by the caller's struct
+         * (e.g. client->config->uri). On the failure path esp_mqtt_destroy_config frees it,
+         * but the analyzer cannot follow that cross-TU cleanup chain. */
+#pragma GCC diagnostic push
+#ifdef __clang__
+#pragma GCC diagnostic ignored "-Wunknown-warning-option"
+#endif
+#pragma GCC diagnostic ignored "-Wanalyzer-malloc-leak"
         *old_config = strdup(new_config);
 
         if (*old_config == NULL) {
             return false;
         }
+
+#pragma GCC diagnostic pop
     }
 
     return true;
@@ -365,14 +332,14 @@ static esp_err_t esp_mqtt_client_create_transport(esp_mqtt_client_handle_t clien
 {
     esp_err_t ret = ESP_OK;
 
-    if (client->transport_list) {
-        esp_transport_list_destroy(client->transport_list);
-        client->transport_list = NULL;
+    if (client->transport.list) {
+        esp_transport_list_destroy(client->transport.list);
+        client->transport.list = NULL;
     }
 
     if (client->config->scheme) {
-        client->transport_list = esp_transport_list_init();
-        ESP_MEM_CHECK(TAG, client->transport_list, return ESP_ERR_NO_MEM);
+        client->transport.list = esp_transport_list_init();
+        ESP_MEM_CHECK(TAG, client->transport.list, return ESP_ERR_NO_MEM);
 
         if ((strncasecmp(client->config->scheme, MQTT_OVER_TCP_SCHEME, sizeof(MQTT_OVER_TCP_SCHEME)) == 0) ||
                 (strncasecmp(client->config->scheme, MQTT_OVER_WS_SCHEME, sizeof(MQTT_OVER_WS_SCHEME)) == 0)) {
@@ -384,7 +351,7 @@ static esp_err_t esp_mqtt_client_create_transport(esp_mqtt_client_handle_t clien
                 esp_transport_tcp_set_interface_name(tcp, client->config->if_name);
             }
 
-            esp_transport_list_add(client->transport_list, tcp, MQTT_OVER_TCP_SCHEME);
+            esp_transport_list_add(client->transport.list, tcp, MQTT_OVER_TCP_SCHEME);
 
             if (strncasecmp(client->config->scheme, MQTT_OVER_WS_SCHEME, sizeof(MQTT_OVER_WS_SCHEME)) == 0) {
 #if MQTT_ENABLE_WS
@@ -396,10 +363,8 @@ static esp_err_t esp_mqtt_client_create_transport(esp_mqtt_client_handle_t clien
                     esp_transport_ws_set_path(ws, client->config->path);
                 }
 
-#ifdef MQTT_SUPPORTED_FEATURE_WS_SUBPROTOCOL
                 esp_transport_ws_set_subprotocol(ws, MQTT_OVER_TCP_SCHEME);
-#endif
-                esp_transport_list_add(client->transport_list, ws, MQTT_OVER_WS_SCHEME);
+                esp_transport_list_add(client->transport.list, ws, MQTT_OVER_WS_SCHEME);
 #else
                 ESP_LOGE(TAG, "Please enable MQTT_ENABLE_WS to use %s", client->config->scheme);
                 ret = ESP_FAIL;
@@ -416,7 +381,7 @@ static esp_err_t esp_mqtt_client_create_transport(esp_mqtt_client_handle_t clien
                 esp_transport_ssl_set_interface_name(ssl, client->config->if_name);
             }
 
-            esp_transport_list_add(client->transport_list, ssl, MQTT_OVER_SSL_SCHEME);
+            esp_transport_list_add(client->transport.list, ssl, MQTT_OVER_SSL_SCHEME);
 
             if (strncasecmp(client->config->scheme, MQTT_OVER_WSS_SCHEME, sizeof(MQTT_OVER_WSS_SCHEME)) == 0) {
 #if MQTT_ENABLE_WS
@@ -428,10 +393,8 @@ static esp_err_t esp_mqtt_client_create_transport(esp_mqtt_client_handle_t clien
                     esp_transport_ws_set_path(wss, client->config->path);
                 }
 
-#ifdef MQTT_SUPPORTED_FEATURE_WS_SUBPROTOCOL
                 esp_transport_ws_set_subprotocol(wss, MQTT_OVER_TCP_SCHEME);
-#endif
-                esp_transport_list_add(client->transport_list, wss, MQTT_OVER_WSS_SCHEME);
+                esp_transport_list_add(client->transport.list, wss, MQTT_OVER_WSS_SCHEME);
 #else
                 ESP_LOGE(TAG, "Please enable MQTT_ENABLE_WS to use %s", client->config->scheme);
                 ret = ESP_FAIL;
@@ -473,7 +436,7 @@ esp_err_t esp_mqtt_set_config(esp_mqtt_client_handle_t client, const esp_mqtt_cl
         });
     }
 
-    mqtt_msg_buffer_destroy(&client->mqtt_state.connection);
+    mqtt_msg_buffer_destroy(&client->mqtt_state.connection.outbound_message);
     int buffer_size = config->buffer.size;
 
     if (buffer_size <= 0) {
@@ -483,14 +446,16 @@ esp_err_t esp_mqtt_set_config(esp_mqtt_client_handle_t client, const esp_mqtt_cl
     // use separate value for output buffer size if configured
     int out_buffer_size = config->buffer.out_size > 0 ? config->buffer.out_size : buffer_size;
 
-    if (mqtt_msg_buffer_init(&client->mqtt_state.connection, out_buffer_size) != ESP_OK) {
+    if (mqtt_msg_buffer_init(&client->mqtt_state.connection.outbound_message, out_buffer_size) != ESP_OK) {
         goto _mqtt_set_config_failed;
     }
 
-    free(client->mqtt_state.in_buffer);
-    client->mqtt_state.in_buffer = (uint8_t *)heap_caps_malloc(buffer_size, MQTT_BUFFER_MEMORY);
-    ESP_MEM_CHECK(TAG, client->mqtt_state.in_buffer, goto _mqtt_set_config_failed);
-    client->mqtt_state.in_buffer_length = buffer_size;
+    mqtt_msg_buffer_destroy(&client->mqtt_state.inbound_message);
+
+    if (mqtt_msg_buffer_init(&client->mqtt_state.inbound_message, buffer_size) != ESP_OK) {
+        goto _mqtt_set_config_failed;
+    }
+
     client->config->message_retransmit_timeout = config->session.message_retransmit_timeout;
 
     if (config->session.message_retransmit_timeout <= 0) {
@@ -726,7 +691,9 @@ esp_err_t esp_mqtt_set_config(esp_mqtt_client_handle_t client, const esp_mqtt_cl
         }
     }
 
+    MQTT_OUTBOX_LOCK(client);
     client->config->outbox_limit = config->outbox.limit;
+    MQTT_OUTBOX_UNLOCK(client);
     esp_err_t config_has_conflict = esp_mqtt_check_cfg_conflict(client->config, config);
     MQTT_API_UNLOCK(client);
     return config_has_conflict;
@@ -742,8 +709,8 @@ void esp_mqtt_destroy_config(esp_mqtt_client_handle_t client)
         return;
     }
 
-    free(client->mqtt_state.in_buffer);
-    mqtt_msg_buffer_destroy(&client->mqtt_state.connection);
+    mqtt_msg_buffer_destroy(&client->mqtt_state.inbound_message);
+    mqtt_msg_buffer_destroy(&client->mqtt_state.connection.outbound_message);
     free(client->config->host);
     free(client->config->uri);
     free(client->config->path);
@@ -765,13 +732,11 @@ void esp_mqtt_destroy_config(esp_mqtt_client_handle_t client)
     esp_mqtt5_client_destory(client);
 #endif
     memset(&client->mqtt_state.connection.information, 0, sizeof(mqtt_connect_info_t));
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
 
     if (client->config->event_loop_handle) {
         esp_event_loop_delete(client->config->event_loop_handle);
     }
 
-#endif
     esp_transport_destroy(client->config->transport);
     memset(client->config, 0, sizeof(mqtt_config_storage_t));
     free(client->config);
@@ -790,7 +755,7 @@ static esp_err_t process_keepalive(esp_mqtt_client_handle_t client)
         const uint64_t keepalive_ms = client->mqtt_state.connection.information.keepalive * 1000;
 
         if (client->wait_for_ping_resp == true) {
-            if (has_timed_out(client->keepalive_tick, keepalive_ms)) {
+            if (has_timed_out(client->tick.keepalive, keepalive_ms)) {
                 ESP_LOGE(TAG, "No PING_RESP, disconnected");
                 esp_mqtt_abort_connection(client);
                 client->wait_for_ping_resp = false;
@@ -800,7 +765,7 @@ static esp_err_t process_keepalive(esp_mqtt_client_handle_t client)
             return ESP_OK;
         }
 
-        if (has_timed_out(client->keepalive_tick, keepalive_ms / 2)) {
+        if (has_timed_out(client->tick.keepalive, keepalive_ms / 2)) {
             if (esp_mqtt_client_ping(client) == ESP_FAIL) {
                 ESP_LOGE(TAG, "Can't send ping, disconnected");
                 esp_mqtt_abort_connection(client);
@@ -808,6 +773,7 @@ static esp_err_t process_keepalive(esp_mqtt_client_handle_t client)
             }
 
             client->wait_for_ping_resp = true;
+            esp_mqtt_dispatch_keepalive_event(client, MQTT_KEEPALIVE_PINGREQ);
             return ESP_OK;
         }
     }
@@ -815,13 +781,13 @@ static esp_err_t process_keepalive(esp_mqtt_client_handle_t client)
     return ESP_OK;
 }
 
-static inline esp_err_t esp_mqtt_write(esp_mqtt_client_handle_t client)
+static esp_err_t esp_mqtt_write(esp_mqtt_client_handle_t client, const mqtt_message_t *message)
 {
-    int wlen = 0, widx = 0, len = client->mqtt_state.connection.outbound_message.length;
+    int wlen = 0, widx = 0, len = message->length;
 
     while (len > 0) {
-        wlen = esp_transport_write(client->transport,
-                                   (char *)client->mqtt_state.connection.outbound_message.data + widx,
+        wlen = esp_transport_write(client->transport.handle,
+                                   (char *)message->data + widx,
                                    len,
                                    client->config->network_timeout_ms);
 
@@ -847,7 +813,6 @@ static inline esp_err_t esp_mqtt_write(esp_mqtt_client_handle_t client)
 static void mqtt_requeue_transmitted_messages(esp_mqtt_client_handle_t client)
 {
     outbox_item_handle_t item;
-
     // Receive Maximum is scoped to the network connection. Requeue previous
     // inflight packets so the new connection admits and counts them once.
     //
@@ -856,6 +821,8 @@ static void mqtt_requeue_transmitted_messages(esp_mqtt_client_handle_t client)
     // It is kept because it is what the client has always done: the periodic
     // retransmit path resends any TRANSMITTED packet regardless of type, so
     // dropping them here would silently break subscriptions that work today.
+    MQTT_OUTBOX_LOCK(client);
+
     while ((item = outbox_dequeue(client->outbox, TRANSMITTED, NULL)) != NULL) {
         size_t len;
         uint16_t msg_id;
@@ -877,6 +844,8 @@ static void mqtt_requeue_transmitted_messages(esp_mqtt_client_handle_t client)
             break;
         }
     }
+
+    MQTT_OUTBOX_UNLOCK(client);
 }
 #endif
 
@@ -888,12 +857,12 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        mqtt5_msg_connect(&client->mqtt_state.connection,
+        mqtt5_msg_connect(&client->mqtt_state.connection.outbound_message,
                           &client->mqtt_state.connection.information, &client->mqtt5_config->connect_property_info,
                           &client->mqtt5_config->will_property_info);
 #endif
     } else {
-        mqtt_msg_connect(&client->mqtt_state.connection,
+        mqtt_msg_connect(&client->mqtt_state.connection.outbound_message,
                          &client->mqtt_state.connection.information);
     }
 
@@ -902,28 +871,28 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
         return ESP_FAIL;
     }
 
-    client->mqtt_state.pending_msg_type = mqtt_get_type(client->mqtt_state.connection.outbound_message.data);
+    client->mqtt_state.connection.outbound_message.type = mqtt_get_type(client->mqtt_state.connection.outbound_message.data);
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        client->mqtt_state.pending_msg_id = mqtt5_get_id(client->mqtt_state.connection.outbound_message.data,
-                                                         client->mqtt_state.connection.outbound_message.length);
+        client->mqtt_state.connection.outbound_message.id = mqtt5_get_id(client->mqtt_state.connection.outbound_message.data,
+                                                                         client->mqtt_state.connection.outbound_message.length);
 #endif
     } else {
-        client->mqtt_state.pending_msg_id = mqtt_get_id(client->mqtt_state.connection.outbound_message.data,
-                                                        client->mqtt_state.connection.outbound_message.length);
+        client->mqtt_state.connection.outbound_message.id = mqtt_get_id(client->mqtt_state.connection.outbound_message.data,
+                                                                        client->mqtt_state.connection.outbound_message.length);
     }
 
     ESP_LOGD(TAG, "Sending MQTT CONNECT message, type: %d, id: %04X",
-             client->mqtt_state.pending_msg_type,
-             client->mqtt_state.pending_msg_id);
+             client->mqtt_state.connection.outbound_message.type,
+             client->mqtt_state.connection.outbound_message.id);
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
         return ESP_FAIL;
     }
 
-    client->mqtt_state.in_buffer_read_len = 0;
-    client->mqtt_state.message_length = 0;
+    client->mqtt_state.inbound_message.read_len = 0;
+    client->mqtt_state.inbound_message.length = 0;
     /* wait configured network timeout for broker connection response */
     uint64_t connack_recv_started = platform_tick_get_ms();
 
@@ -936,8 +905,8 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
         return ESP_FAIL;
     }
 
-    if (mqtt_get_type(client->mqtt_state.in_buffer) != MQTT_MSG_TYPE_CONNACK) {
-        ESP_LOGE(TAG, "Invalid MSG_TYPE response: %d, read_len: %d", mqtt_get_type(client->mqtt_state.in_buffer), read_len);
+    if (mqtt_get_type(client->mqtt_state.inbound_message.data) != MQTT_MSG_TYPE_CONNACK) {
+        ESP_LOGE(TAG, "Invalid MSG_TYPE response: %d, read_len: %d", mqtt_get_type(client->mqtt_state.inbound_message.data), read_len);
         return ESP_FAIL;
     }
 
@@ -952,8 +921,8 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
 
 #endif
     } else {
-        client->mqtt_state.in_buffer_read_len = 0;
-        connect_rsp_code = mqtt_get_connect_return_code(client->mqtt_state.in_buffer);
+        client->mqtt_state.inbound_message.read_len = 0;
+        connect_rsp_code = mqtt_get_connect_return_code(client->mqtt_state.inbound_message.data);
 
         if (connect_rsp_code == MQTT_CONNECTION_ACCEPTED) {
             ESP_LOGD(TAG, "Connected");
@@ -997,9 +966,9 @@ static esp_err_t esp_mqtt_connect(esp_mqtt_client_handle_t client, int timeout_m
 static void esp_mqtt_abort_connection(esp_mqtt_client_handle_t client)
 {
     MQTT_API_LOCK(client);
-    esp_transport_close(client->transport);
+    esp_transport_close(client->transport.handle);
     client->wait_timeout_ms = client->config->reconnect_timeout_ms;
-    client->reconnect_tick = platform_tick_get_ms();
+    client->tick.reconnect = platform_tick_get_ms();
     client->state = MQTT_STATE_WAIT_RECONNECT;
     ESP_LOGD(TAG, "Reconnect after %d ms", client->wait_timeout_ms);
     client->event.event_id = MQTT_EVENT_DISCONNECTED;
@@ -1014,6 +983,12 @@ static bool create_client_data(esp_mqtt_client_handle_t client)
     ESP_MEM_CHECK(TAG, client->event.error_handle, return false)
     client->api_lock = xSemaphoreCreateRecursiveMutex();
     ESP_MEM_CHECK(TAG, client->api_lock, return false);
+    client->outbox_lock = xSemaphoreCreateRecursiveMutex();
+    ESP_MEM_CHECK(TAG, client->outbox_lock, return false);
+#ifdef MQTT_PROTOCOL_5
+    client->mqtt5_state_lock = xSemaphoreCreateRecursiveMutex();
+    ESP_MEM_CHECK(TAG, client->mqtt5_state_lock, return false);
+#endif
     client->outbox = outbox_init();
     ESP_MEM_CHECK(TAG, client->outbox, return false);
     client->status_bits = xEventGroupCreate();
@@ -1023,14 +998,9 @@ static bool create_client_data(esp_mqtt_client_handle_t client)
 
 esp_mqtt_client_handle_t esp_mqtt_client_init(const esp_mqtt_client_config_t *config)
 {
+    /* Atomically updated fields (state, last_message_id, task_running) must not live in PSRAM. */
     esp_mqtt_client_handle_t client = heap_caps_calloc(1, sizeof(struct esp_mqtt_client),
-#if MQTT_EVENT_QUEUE_SIZE > 1
-                                                       // if supporting multiple queued events, we keep track of them
-                                                       // using atomic variable, so need to make sure it won't get allocated in PSRAM
                                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-#else
-                                                       MALLOC_CAP_DEFAULT);
-#endif
     ESP_MEM_CHECK(TAG, client, return NULL);
 
     if (!create_client_data(client)) {
@@ -1041,7 +1011,8 @@ esp_mqtt_client_handle_t esp_mqtt_client_init(const esp_mqtt_client_config_t *co
         goto _mqtt_init_failed;
     }
 
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
+    atomic_init(&client->task_running, false);
+    atomic_init(&client->last_message_id, 0);
     esp_event_loop_args_t no_task_loop = {
         .queue_size = MQTT_EVENT_QUEUE_SIZE,
         .task_name = NULL,
@@ -1050,10 +1021,9 @@ esp_mqtt_client_handle_t esp_mqtt_client_init(const esp_mqtt_client_config_t *co
 #if MQTT_EVENT_QUEUE_SIZE > 1
     atomic_init(&client->queued_events, 0);
 #endif
-#endif
-    client->keepalive_tick = platform_tick_get_ms();
-    client->reconnect_tick = platform_tick_get_ms();
-    client->refresh_connection_tick = platform_tick_get_ms();
+    client->tick.keepalive = platform_tick_get_ms();
+    client->tick.reconnect = platform_tick_get_ms();
+    client->tick.refresh_connection = platform_tick_get_ms();
     client->wait_for_ping_resp = false;
 #ifdef MQTT_PROTOCOL_5
 
@@ -1081,8 +1051,8 @@ esp_err_t esp_mqtt_client_destroy(esp_mqtt_client_handle_t client)
 
     esp_mqtt_destroy_config(client);
 
-    if (client->transport_list) {
-        esp_transport_list_destroy(client->transport_list);
+    if (client->transport.list) {
+        esp_transport_list_destroy(client->transport.list);
     }
 
     if (client->outbox) {
@@ -1097,6 +1067,17 @@ esp_err_t esp_mqtt_client_destroy(esp_mqtt_client_handle_t client)
         vSemaphoreDelete(client->api_lock);
     }
 
+    if (client->outbox_lock) {
+        vSemaphoreDelete(client->outbox_lock);
+    }
+
+#ifdef MQTT_PROTOCOL_5
+
+    if (client->mqtt5_state_lock) {
+        vSemaphoreDelete(client->mqtt5_state_lock);
+    }
+
+#endif
     free(client->event.error_handle);
     free(client);
     return ESP_OK;
@@ -1241,10 +1222,10 @@ static esp_err_t esp_mqtt_dispatch_event_with_msgid(esp_mqtt_client_handle_t cli
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        client->event.msg_id = mqtt5_get_id(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_length);
+        client->event.msg_id = mqtt5_get_id(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.buffer_length);
 #endif
     } else {
-        client->event.msg_id = mqtt_get_id(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_length);
+        client->event.msg_id = mqtt_get_id(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.buffer_length);
     }
 
     return esp_mqtt_dispatch_event(client);
@@ -1264,18 +1245,35 @@ esp_err_t esp_mqtt_dispatch_custom_event(esp_mqtt_client_handle_t client, esp_mq
     return ret;
 }
 
+static const char s_keepalive_pingreq = (char)MQTT_KEEPALIVE_PINGREQ;
+static const char s_keepalive_pingresp = (char)MQTT_KEEPALIVE_PINGRESP;
+
+static void esp_mqtt_dispatch_keepalive_event(esp_mqtt_client_handle_t client, esp_mqtt_keepalive_kind_t kind)
+{
+    client->event = (esp_mqtt_event_t) {
+        .event_id = MQTT_EVENT_KEEPALIVE,
+        .data_len = 1,
+        .error_handle = client->event.error_handle,
+#ifdef CONFIG_MQTT_PROTOCOL_5
+        .property = client->event.property,
+#endif
+    };
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-qual"
+    client->event.data = (kind == MQTT_KEEPALIVE_PINGRESP)
+                         ? (char *)&s_keepalive_pingresp
+                         : (char *)&s_keepalive_pingreq;
+#pragma GCC diagnostic pop
+    esp_mqtt_dispatch_event(client);
+}
+
 static esp_err_t esp_mqtt_dispatch_event(esp_mqtt_client_handle_t client)
 {
     client->event.client = client;
     client->event.protocol_ver = client->mqtt_state.connection.information.protocol_ver;
-    esp_err_t ret = ESP_FAIL;
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
     esp_event_post_to(client->config->event_loop_handle, MQTT_EVENTS, client->event.event_id, &client->event,
                       sizeof(client->event), portMAX_DELAY);
-    ret = esp_event_loop_run(client->config->event_loop_handle, 0);
-#else
-    return ESP_FAIL;
-#endif
+    esp_err_t ret = esp_event_loop_run(client->config->event_loop_handle, 0);
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
@@ -1289,9 +1287,9 @@ static esp_err_t esp_mqtt_dispatch_event(esp_mqtt_client_handle_t client)
 
 static esp_err_t deliver_publish(esp_mqtt_client_handle_t client)
 {
-    uint8_t *msg_buf = client->mqtt_state.in_buffer;
-    size_t msg_read_len = client->mqtt_state.in_buffer_read_len;
-    size_t msg_total_len = client->mqtt_state.message_length;
+    uint8_t *msg_buf = client->mqtt_state.inbound_message.data;
+    size_t msg_read_len = client->mqtt_state.inbound_message.read_len;
+    size_t msg_total_len = client->mqtt_state.inbound_message.length;
     size_t msg_topic_len = msg_read_len;
     size_t msg_data_len = msg_read_len;
     size_t msg_data_offset = 0;
@@ -1368,12 +1366,12 @@ static esp_err_t deliver_publish(esp_mqtt_client_handle_t client)
             }
 
 #endif
-            size_t buf_len = client->mqtt_state.in_buffer_length;
-            msg_data = (char *)client->mqtt_state.in_buffer;
+            size_t buf_len = client->mqtt_state.inbound_message.buffer_length;
+            msg_data = (char *)client->mqtt_state.inbound_message.data;
             msg_topic = saved_msg_topic;
             msg_topic_len = saved_msg_topic_len;
             msg_data_offset += msg_data_len;
-            int ret = esp_transport_read(client->transport, (char *)client->mqtt_state.in_buffer,
+            int ret = esp_transport_read(client->transport.handle, (char *)client->mqtt_state.inbound_message.data,
                                          msg_total_len - msg_read_len > buf_len ? buf_len : msg_total_len - msg_read_len,
                                          client->config->network_timeout_ms);
 
@@ -1392,8 +1390,8 @@ static esp_err_t deliver_publish(esp_mqtt_client_handle_t client)
 
 static esp_err_t deliver_suback(esp_mqtt_client_handle_t client)
 {
-    uint8_t *msg_buf = client->mqtt_state.in_buffer;
-    size_t msg_data_len = client->mqtt_state.in_buffer_read_len;
+    uint8_t *msg_buf = client->mqtt_state.inbound_message.data;
+    size_t msg_data_len = client->mqtt_state.inbound_message.read_len;
     char *msg_data = NULL;
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
@@ -1439,7 +1437,11 @@ static esp_err_t deliver_suback(esp_mqtt_client_handle_t client)
 // Return false when message is not found, making the received counterpart invalid.
 static bool remove_initiator_message(esp_mqtt_client_handle_t client, int msg_type, int msg_id)
 {
-    if (outbox_delete(client->outbox, msg_id, msg_type) == ESP_OK) {
+    MQTT_OUTBOX_LOCK(client);
+    esp_err_t err = outbox_delete(client->outbox, msg_id, msg_type);
+    MQTT_OUTBOX_UNLOCK(client);
+
+    if (err == ESP_OK) {
         ESP_LOGD(TAG, "Removed pending_id=%d", msg_id);
         return true;
     }
@@ -1448,20 +1450,54 @@ static bool remove_initiator_message(esp_mqtt_client_handle_t client, int msg_ty
     return false;
 }
 
-static outbox_item_handle_t mqtt_enqueue(esp_mqtt_client_handle_t client, uint8_t *remaining_data, int remaining_len)
+static bool mqtt_outbox_has_capacity(outbox_handle_t outbox, uint64_t limit, size_t needed)
 {
-    ESP_LOGD(TAG, "mqtt_enqueue id: %d, type=%d successful",
-             client->mqtt_state.pending_msg_id, client->mqtt_state.pending_msg_type);
-    outbox_message_t msg = { 0 };
-    msg.data = client->mqtt_state.connection.outbound_message.data;
-    msg.len =  client->mqtt_state.connection.outbound_message.length;
-    msg.msg_id = client->mqtt_state.pending_msg_id;
-    msg.msg_type = client->mqtt_state.pending_msg_type;
-    msg.msg_qos = client->mqtt_state.pending_publish_qos;
-    msg.remaining_data = remaining_data;
-    msg.remaining_len = remaining_len;
-    //Copy to queue buffer
-    return outbox_enqueue(client->outbox, &msg, platform_tick_get_ms());
+    if (limit == 0) {
+        return true;
+    }
+
+    uint64_t size = outbox_get_size(outbox);
+    return needed <= limit && size <= limit - needed;
+}
+
+static int mqtt_outbox_store(outbox_handle_t outbox, uint64_t limit, mqtt_message_t *message,
+                             pending_state_t pending, outbox_item_handle_t *stored_item)
+{
+    uint16_t id = message->id;
+
+    if (!mqtt_outbox_has_capacity(outbox, limit, message->buffer_length)) {
+        return -2;
+    }
+
+    outbox_item_handle_t item = outbox_enqueue(outbox, message, platform_tick_get_ms());
+
+    if (!item) {
+        return -1;
+    }
+
+    if (pending != QUEUED) {
+        outbox_set_pending(outbox, id, pending);
+    }
+
+    if (stored_item) {
+        *stored_item = item;
+    }
+
+    return 0;
+}
+
+static esp_err_t mqtt_write_item_from_outbox(esp_mqtt_client_handle_t client, outbox_item_handle_t item)
+{
+    mqtt_message_t message = {0};
+    MQTT_OUTBOX_LOCK(client);
+    message.data = outbox_item_get_data(item, &message.length, &message.id, &message.type, &message.qos);
+    MQTT_OUTBOX_UNLOCK(client);
+
+    if (!message.data) {
+        return ESP_FAIL;
+    }
+
+    return esp_mqtt_write(client, &message);
 }
 
 /*
@@ -1470,18 +1506,18 @@ static outbox_item_handle_t mqtt_enqueue(esp_mqtt_client_handle_t client, uint8_
  *     -1 timeout while in-the-middle of the message
  *      0 if no message has been received
  *      1 if a message has been received and placed to client->mqtt_state:
- *           message length:  client->mqtt_state.message_length
- *           message content: client->mqtt_state.in_buffer
+ *           message length:  client->mqtt_state.inbound_message.length
+ *           message content: client->mqtt_state.inbound_message.data
  *
  */
 static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_timeout_ms)
 {
     int read_len, total_len, fixed_header_len;
-    uint8_t *buf = client->mqtt_state.in_buffer + client->mqtt_state.in_buffer_read_len;
-    esp_transport_handle_t t = client->transport;
-    client->mqtt_state.message_length = 0;
+    uint8_t *buf = client->mqtt_state.inbound_message.data + client->mqtt_state.inbound_message.read_len;
+    esp_transport_handle_t t = client->transport.handle;
+    client->mqtt_state.inbound_message.length = 0;
 
-    if (client->mqtt_state.in_buffer_read_len == 0) {
+    if (client->mqtt_state.inbound_message.read_len == 0) {
         /*
          * Read first byte of the mqtt packet fixed header, it contains packet
          * type and flags.
@@ -1504,11 +1540,11 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
         }
 
         buf++;
-        client->mqtt_state.in_buffer_read_len++;
+        client->mqtt_state.inbound_message.read_len++;
     }
 
-    if ((client->mqtt_state.in_buffer_read_len == 1) ||
-            ((client->mqtt_state.in_buffer_read_len < 6) && (*(buf - 1) & 0x80))) {
+    if ((client->mqtt_state.inbound_message.read_len == 1) ||
+            ((client->mqtt_state.inbound_message.read_len < 6) && (*(buf - 1) & 0x80))) {
         do {
             /*
              * Read the "remaining length" part of mqtt packet fixed header.  It
@@ -1525,25 +1561,25 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
 
             ESP_LOGD(TAG, "%s: read \"remaining length\" byte: 0x%x", __func__, *buf);
             buf++;
-            client->mqtt_state.in_buffer_read_len++;
-        } while ((client->mqtt_state.in_buffer_read_len < 6) && (*(buf - 1) & 0x80));
+            client->mqtt_state.inbound_message.read_len++;
+        } while ((client->mqtt_state.inbound_message.read_len < 6) && (*(buf - 1) & 0x80));
     }
 
-    total_len = mqtt_get_total_length(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len,
+    total_len = mqtt_get_total_length(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len,
                                       &fixed_header_len);
     ESP_LOGD(TAG, "%s: total message length: %d (already read: %"NEWLIB_NANO_COMPAT_FORMAT")", __func__, total_len,
-             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len));
-    client->mqtt_state.message_length = total_len;
+             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len));
+    client->mqtt_state.inbound_message.length = total_len;
 
-    if (client->mqtt_state.in_buffer_length < total_len) {
-        if (mqtt_get_type(client->mqtt_state.in_buffer) == MQTT_MSG_TYPE_PUBLISH) {
+    if (client->mqtt_state.inbound_message.buffer_length < total_len) {
+        if (mqtt_get_type(client->mqtt_state.inbound_message.data) == MQTT_MSG_TYPE_PUBLISH) {
             /*
              * In case larger publish messages, we only need to read full topic, data can be split to multiple data event.
              * Evaluate and correct total_len to read only publish message header, so data can be read separately
              */
-            if (client->mqtt_state.in_buffer_read_len < fixed_header_len + 2) {
+            if (client->mqtt_state.inbound_message.read_len < fixed_header_len + 2) {
                 /* read next 2 bytes - topic length to get minimum portion of publish packet */
-                read_len = esp_transport_read(t, (char *)buf, client->mqtt_state.in_buffer_read_len - fixed_header_len + 2,
+                read_len = esp_transport_read(t, (char *)buf, client->mqtt_state.inbound_message.read_len - fixed_header_len + 2,
                                               read_poll_timeout_ms);
                 ESP_LOGD(TAG, "%s: read_len=%d", __func__, read_len);
 
@@ -1551,27 +1587,27 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
                     return esp_mqtt_handle_transport_read_error(read_len, client, true);
                 }
 
-                client->mqtt_state.in_buffer_read_len += read_len;
+                client->mqtt_state.inbound_message.read_len += read_len;
                 buf += read_len;
 
-                if (client->mqtt_state.in_buffer_read_len < fixed_header_len + 2) {
+                if (client->mqtt_state.inbound_message.read_len < fixed_header_len + 2) {
                     ESP_LOGD(TAG,
                              "%s: transport_read(): message reading left in progress :: total message length: %d (already read: %"NEWLIB_NANO_COMPAT_FORMAT")",
-                             __func__, total_len, NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len));
+                             __func__, total_len, NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len));
                     return 0;
                 }
             }
 
-            int topic_len = client->mqtt_state.in_buffer[fixed_header_len] << 8;
-            topic_len |= client->mqtt_state.in_buffer[fixed_header_len + 1];
-            total_len = fixed_header_len + topic_len + (mqtt_get_qos(client->mqtt_state.in_buffer) > 0 ? 2 : 0);
+            int topic_len = client->mqtt_state.inbound_message.data[fixed_header_len] << 8;
+            topic_len |= client->mqtt_state.inbound_message.data[fixed_header_len + 1];
+            total_len = fixed_header_len + topic_len + (mqtt_get_qos(client->mqtt_state.inbound_message.data) > 0 ? 2 : 0);
             ESP_LOGD(TAG, "%s: total len modified to %d as message longer than input buffer", __func__, total_len);
 
-            if (client->mqtt_state.in_buffer_length < total_len) {
+            if (client->mqtt_state.inbound_message.buffer_length < total_len) {
                 ESP_LOGE(TAG, "%s: message is too big, insufficient buffer size", __func__);
                 goto err;
             } else {
-                total_len = client->mqtt_state.in_buffer_length;
+                total_len = client->mqtt_state.inbound_message.buffer_length;
             }
 
             /* free to continue with reading */
@@ -1581,28 +1617,28 @@ static int mqtt_message_receive(esp_mqtt_client_handle_t client, int read_poll_t
         }
     }
 
-    if (client->mqtt_state.in_buffer_read_len < total_len) {
+    if (client->mqtt_state.inbound_message.read_len < total_len) {
         /* read the rest of the mqtt message */
-        read_len = esp_transport_read(t, (char *)buf, total_len - client->mqtt_state.in_buffer_read_len, read_poll_timeout_ms);
+        read_len = esp_transport_read(t, (char *)buf, total_len - client->mqtt_state.inbound_message.read_len, read_poll_timeout_ms);
         ESP_LOGD(TAG, "%s: read_len=%d", __func__, read_len);
 
         if (read_len <= 0) {
             return esp_mqtt_handle_transport_read_error(read_len, client, true);
         }
 
-        client->mqtt_state.in_buffer_read_len += read_len;
+        client->mqtt_state.inbound_message.read_len += read_len;
 
-        if (client->mqtt_state.in_buffer_read_len < total_len) {
+        if (client->mqtt_state.inbound_message.read_len < total_len) {
             ESP_LOGD(TAG,
                      "%s: transport_read(): message reading left in progress :: total message length: %d (already read: %"NEWLIB_NANO_COMPAT_FORMAT")",
-                     __func__, total_len, NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len));
+                     __func__, total_len, NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len));
             return 0;
         }
     }
 
     ESP_LOGV(TAG, "%s: transport_read():%"NEWLIB_NANO_COMPAT_FORMAT" %"NEWLIB_NANO_COMPAT_FORMAT, __func__,
-             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len),
-             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.message_length));
+             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len),
+             NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.length));
     return 1;
 err:
     esp_mqtt_client_dispatch_transport_error(client);
@@ -1613,7 +1649,7 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 {
     uint8_t msg_type = 0, msg_qos = 0;
     uint16_t msg_id = 0;
-    size_t previous_in_buffer_read_len = client->mqtt_state.in_buffer_read_len;
+    size_t previous_in_buffer_read_len = client->mqtt_state.inbound_message.read_len;
     /* non-blocking receive in order not to block other tasks */
     int recv = mqtt_message_receive(client, 0);
 
@@ -1622,7 +1658,7 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
     }
 
     if (recv == -1) {    // Mid-message timeout
-        if (previous_in_buffer_read_len == client->mqtt_state.in_buffer_read_len) {
+        if (previous_in_buffer_read_len == client->mqtt_state.inbound_message.read_len) {
             // Report error only if didn't receive anything since previous iteration
             ESP_LOGE(TAG, "%s: Network timeout while reading MQTT message", __func__);
             return ESP_FAIL;
@@ -1636,17 +1672,17 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
         return ESP_FAIL;
     }
 
-    int read_len = client->mqtt_state.message_length;
+    int read_len = client->mqtt_state.inbound_message.length;
     // If the message was valid, get the type, quality of service and id of the message
-    msg_type = mqtt_get_type(client->mqtt_state.in_buffer);
-    msg_qos = mqtt_get_qos(client->mqtt_state.in_buffer);
+    msg_type = mqtt_get_type(client->mqtt_state.inbound_message.data);
+    msg_qos = mqtt_get_qos(client->mqtt_state.inbound_message.data);
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        msg_id = mqtt5_get_id(client->mqtt_state.in_buffer, read_len);
+        msg_id = mqtt5_get_id(client->mqtt_state.inbound_message.data, read_len);
 #endif
     } else {
-        msg_id = mqtt_get_id(client->mqtt_state.in_buffer, read_len);
+        msg_id = mqtt_get_id(client->mqtt_state.inbound_message.data, read_len);
     }
 
     ESP_LOGD(TAG, "msg_type=%d, msg_id=%d", msg_type, msg_id);
@@ -1659,8 +1695,8 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 #endif
             ESP_LOGD(TAG,
                      "deliver_suback, message_length_read=%"NEWLIB_NANO_COMPAT_FORMAT", message_length=%"NEWLIB_NANO_COMPAT_FORMAT,
-                     NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len),
-                     NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.message_length));
+                     NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len),
+                     NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.length));
 
             if (deliver_suback(client) != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to deliver suback message id=%d", msg_id);
@@ -1685,8 +1721,8 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
     case MQTT_MSG_TYPE_PUBLISH:
         ESP_LOGD(TAG,
                  "deliver_publish, message_length_read=%"NEWLIB_NANO_COMPAT_FORMAT", message_length=%"NEWLIB_NANO_COMPAT_FORMAT,
-                 NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.in_buffer_read_len),
-                 NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.message_length));
+                 NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.read_len),
+                 NEWLIB_NANO_COMPAT_CAST(client->mqtt_state.inbound_message.length));
 
         if (deliver_publish(client) != ESP_OK) {
             ESP_LOGE(TAG, "Failed to deliver publish message id=%d", msg_id);
@@ -1697,18 +1733,18 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
             if (msg_qos == 1) {
                 if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-                    mqtt5_msg_puback(&client->mqtt_state.connection, msg_id);
+                    mqtt5_msg_puback(&client->mqtt_state.connection.outbound_message, msg_id);
 #endif
                 } else {
-                    mqtt_msg_puback(&client->mqtt_state.connection, msg_id);
+                    mqtt_msg_puback(&client->mqtt_state.connection.outbound_message, msg_id);
                 }
             } else if (msg_qos == 2) {
                 if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-                    mqtt5_msg_pubrec(&client->mqtt_state.connection, msg_id);
+                    mqtt5_msg_pubrec(&client->mqtt_state.connection.outbound_message, msg_id);
 #endif
                 } else {
-                    mqtt_msg_pubrec(&client->mqtt_state.connection, msg_id);
+                    mqtt_msg_pubrec(&client->mqtt_state.connection.outbound_message, msg_id);
                 }
             }
 
@@ -1719,7 +1755,7 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 
             ESP_LOGD(TAG, "Queue response QoS: %d", msg_qos);
 
-            if (esp_mqtt_write(client) != ESP_OK) {
+            if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
                 ESP_LOGE(TAG, "Error write qos msg response, qos = %d", msg_qos);
                 return ESP_FAIL;
             }
@@ -1751,12 +1787,12 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 
         if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-            ESP_LOGI(TAG, "MQTT_MSG_TYPE_PUBREC return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                              client->mqtt_state.in_buffer_read_len));
-            mqtt5_msg_pubrel(&client->mqtt_state.connection, msg_id);
+            ESP_LOGI(TAG, "MQTT_MSG_TYPE_PUBREC return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                              client->mqtt_state.inbound_message.read_len));
+            mqtt5_msg_pubrel(&client->mqtt_state.connection.outbound_message, msg_id);
 #endif
         } else {
-            mqtt_msg_pubrel(&client->mqtt_state.connection, msg_id);
+            mqtt_msg_pubrel(&client->mqtt_state.connection.outbound_message, msg_id);
         }
 
         if (client->mqtt_state.connection.outbound_message.length == 0) {
@@ -1764,8 +1800,10 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
             return ESP_FAIL;
         }
 
+        MQTT_OUTBOX_LOCK(client);
         outbox_set_pending(client->outbox, msg_id, ACKNOWLEDGED);
-        esp_mqtt_write(client);
+        MQTT_OUTBOX_UNLOCK(client);
+        esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message);
         break;
 
     case MQTT_MSG_TYPE_PUBREL:
@@ -1773,12 +1811,12 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 
         if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-            ESP_LOGI(TAG, "MQTT_MSG_TYPE_PUBREL return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                              client->mqtt_state.in_buffer_read_len));
-            mqtt5_msg_pubcomp(&client->mqtt_state.connection, msg_id);
+            ESP_LOGI(TAG, "MQTT_MSG_TYPE_PUBREL return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                              client->mqtt_state.inbound_message.read_len));
+            mqtt5_msg_pubcomp(&client->mqtt_state.connection.outbound_message, msg_id);
 #endif
         } else {
-            mqtt_msg_pubcomp(&client->mqtt_state.connection, msg_id);
+            mqtt_msg_pubcomp(&client->mqtt_state.connection.outbound_message, msg_id);
         }
 
         if (client->mqtt_state.connection.outbound_message.length == 0) {
@@ -1786,7 +1824,7 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
             return ESP_FAIL;
         }
 
-        esp_mqtt_write(client);
+        esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message);
         break;
 
     case MQTT_MSG_TYPE_PUBCOMP:
@@ -1818,7 +1856,8 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
          * Packets, the Client MUST send a PINGREQ Packet [MQTT-3.1.2-23].
          * [MQTT-3.1.2-23]
          */
-        client->keepalive_tick = platform_tick_get_ms();
+        client->tick.keepalive = platform_tick_get_ms();
+        esp_mqtt_dispatch_keepalive_event(client, MQTT_KEEPALIVE_PINGRESP);
         break;
 
     case MQTT_MSG_TYPE_DISCONNECT:
@@ -1832,8 +1871,8 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
             client->event.error_handle->disconnect_return_code = disconnect_rsp_code;
-            client->event.reason_code = disconnect_rsp_code;
 #pragma GCC diagnostic pop
+            client->event.reason_code = disconnect_rsp_code;
             esp_mqtt_dispatch_event_with_msgid(client);
         }
 
@@ -1841,27 +1880,30 @@ static esp_err_t mqtt_process_receive(esp_mqtt_client_handle_t client)
         break;
     }
 
-    client->mqtt_state.in_buffer_read_len = 0;
+    client->mqtt_state.inbound_message.read_len = 0;
     return ESP_OK;
 }
 
 static esp_err_t mqtt_resend_queued(esp_mqtt_client_handle_t client, outbox_item_handle_t item)
 {
+    MQTT_OUTBOX_LOCK(client);
     // decode queued data
     client->mqtt_state.connection.outbound_message.data = outbox_item_get_data(item,
-                                                                               &client->mqtt_state.connection.outbound_message.length, &client->mqtt_state.pending_msg_id,
-                                                                               &client->mqtt_state.pending_msg_type, &client->mqtt_state.pending_publish_qos);
+                                                                               &client->mqtt_state.connection.outbound_message.length, &client->mqtt_state.connection.outbound_message.id,
+                                                                               &client->mqtt_state.connection.outbound_message.type, &client->mqtt_state.connection.outbound_message.qos);
 
     // set duplicate flag for QoS-1 and QoS-2 messages
-    if (client->mqtt_state.pending_msg_type == MQTT_MSG_TYPE_PUBLISH && client->mqtt_state.pending_publish_qos > 0 &&
+    if (client->mqtt_state.connection.outbound_message.type == MQTT_MSG_TYPE_PUBLISH && client->mqtt_state.connection.outbound_message.qos > 0 &&
             (outbox_item_get_pending(item) == TRANSMITTED)) {
         mqtt_set_dup(client->mqtt_state.connection.outbound_message.data);
-        ESP_LOGD(TAG, "Sending Duplicated QoS%d message with id=%d", client->mqtt_state.pending_publish_qos,
-                 client->mqtt_state.pending_msg_id);
+        ESP_LOGD(TAG, "Sending Duplicated QoS%d message with id=%d", client->mqtt_state.connection.outbound_message.qos,
+                 client->mqtt_state.connection.outbound_message.id);
     }
 
+    MQTT_OUTBOX_UNLOCK(client);
+
     // try to resend the data
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
         ESP_LOGE(TAG, "Error to resend data ");
         esp_mqtt_abort_connection(client);
         return ESP_FAIL;
@@ -1891,16 +1933,18 @@ static outbox_item_handle_t mqtt_get_queued_qos0(outbox_handle_t outbox)
 
 static esp_err_t mqtt_resend_pubrel(esp_mqtt_client_handle_t client, outbox_item_handle_t item)
 {
+    MQTT_OUTBOX_LOCK(client);
     client->mqtt_state.connection.outbound_message.data = outbox_item_get_data(item,
-                                                                               &client->mqtt_state.connection.outbound_message.length, &client->mqtt_state.pending_msg_id,
-                                                                               &client->mqtt_state.pending_msg_type, &client->mqtt_state.pending_publish_qos);
+                                                                               &client->mqtt_state.connection.outbound_message.length, &client->mqtt_state.connection.outbound_message.id,
+                                                                               &client->mqtt_state.connection.outbound_message.type, &client->mqtt_state.connection.outbound_message.qos);
+    MQTT_OUTBOX_UNLOCK(client);
 
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        mqtt5_msg_pubrel(&client->mqtt_state.connection, client->mqtt_state.pending_msg_id);
+        mqtt5_msg_pubrel(&client->mqtt_state.connection.outbound_message, client->mqtt_state.connection.outbound_message.id);
 #endif
     } else {
-        mqtt_msg_pubrel(&client->mqtt_state.connection, client->mqtt_state.pending_msg_id);
+        mqtt_msg_pubrel(&client->mqtt_state.connection.outbound_message, client->mqtt_state.connection.outbound_message.id);
     }
 
     if (client->mqtt_state.connection.outbound_message.length == 0) {
@@ -1908,7 +1952,7 @@ static esp_err_t mqtt_resend_pubrel(esp_mqtt_client_handle_t client, outbox_item
         return ESP_FAIL;
     }
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
         ESP_LOGE(TAG, "Error to resend data ");
         esp_mqtt_abort_connection(client);
         return ESP_FAIL;
@@ -1924,8 +1968,15 @@ static void mqtt_delete_expired_messages(esp_mqtt_client_handle_t client)
     // also report the deleted items as MQTT_EVENT_DELETED events if enabled
     int msg_id = 0;
 
-    while ((msg_id = outbox_delete_single_expired(client->outbox, platform_tick_get_ms(),
-                                                  OUTBOX_EXPIRED_TIMEOUT_MS)) >= 0) {
+    while (true) {
+        MQTT_OUTBOX_LOCK(client);
+        msg_id = outbox_delete_single_expired(client->outbox, platform_tick_get_ms(), OUTBOX_EXPIRED_TIMEOUT_MS);
+        MQTT_OUTBOX_UNLOCK(client);
+
+        if (msg_id < 0) {
+            break;
+        }
+
         client->event.event_id = MQTT_EVENT_DELETED;
         client->event.msg_id = msg_id;
 
@@ -1935,7 +1986,9 @@ static void mqtt_delete_expired_messages(esp_mqtt_client_handle_t client)
     }
 
 #else
+    MQTT_OUTBOX_LOCK(client);
     outbox_delete_expired(client->outbox, platform_tick_get_ms(), OUTBOX_EXPIRED_TIMEOUT_MS);
+    MQTT_OUTBOX_UNLOCK(client);
 #endif
 }
 
@@ -1990,10 +2043,10 @@ static void esp_mqtt_task(void *pv)
             break;
 
         case MQTT_STATE_INIT:
-            xEventGroupClearBits(client->status_bits, RECONNECT_BIT | DISCONNECT_BIT);
-            client->transport = client->config->transport;
+            xEventGroupClearBits(client->status_bits, RECONNECT_BIT | DISCONNECT_BIT | STOP_REQ_BIT);
+            client->transport.handle = client->config->transport;
 
-            if (!client->transport) {
+            if (!client->transport.handle) {
                 if (esp_mqtt_client_create_transport(client) != ESP_OK) {
                     ESP_LOGE(TAG, "Failed to create transport list");
                     client->run = false;
@@ -2001,9 +2054,9 @@ static void esp_mqtt_task(void *pv)
                 }
 
                 //get transport by scheme
-                client->transport = esp_transport_list_get_transport(client->transport_list, client->config->scheme);
+                client->transport.handle = esp_transport_list_get_transport(client->transport.list, client->config->scheme);
 
-                if (client->transport == NULL) {
+                if (client->transport.handle == NULL) {
                     ESP_LOGE(TAG, "There are no transports valid, stop mqtt client, config scheme = %s", client->config->scheme);
                     client->run = false;
                     break;
@@ -2012,21 +2065,21 @@ static void esp_mqtt_task(void *pv)
 
             //default port
             if (client->config->port == 0) {
-                client->config->port = esp_transport_get_default_port(client->transport);
+                client->config->port = esp_transport_get_default_port(client->transport.handle);
             }
 
 #if MQTT_ENABLE_SSL
-            esp_mqtt_set_ssl_transport_properties(client->transport_list, client->config);
+            esp_mqtt_set_ssl_transport_properties(client->transport.list, client->config);
 #endif
 
             if (client->config->tcp_keep_alive_cfg.keep_alive_enable) {
-                esp_transport_tcp_set_keep_alive(client->transport, &client->config->tcp_keep_alive_cfg);
+                esp_transport_tcp_set_keep_alive(client->transport.handle, &client->config->tcp_keep_alive_cfg);
             }
 
             client->event.event_id = MQTT_EVENT_BEFORE_CONNECT;
             esp_mqtt_dispatch_event_with_msgid(client);
 
-            if (esp_transport_connect(client->transport,
+            if (esp_transport_connect(client->transport.handle,
                                       client->config->host,
                                       client->config->port,
                                       client->config->network_timeout_ms) < 0) {
@@ -2047,13 +2100,13 @@ static void esp_mqtt_task(void *pv)
             client->event.event_id = MQTT_EVENT_CONNECTED;
 
             if (client->mqtt_state.connection.information.protocol_ver != MQTT_PROTOCOL_V_5) {
-                client->event.session_present = mqtt_get_connect_session_present(client->mqtt_state.in_buffer);
+                client->event.session_present = mqtt_get_connect_session_present(client->mqtt_state.inbound_message.data);
             }
 
             client->state = MQTT_STATE_CONNECTED;
             esp_mqtt_dispatch_event_with_msgid(client);
-            client->refresh_connection_tick = platform_tick_get_ms();
-            client->keepalive_tick = platform_tick_get_ms();
+            client->tick.refresh_connection = platform_tick_get_ms();
+            client->tick.keepalive = platform_tick_get_ms();
             break;
 
         case MQTT_STATE_CONNECTED:
@@ -2077,6 +2130,7 @@ static void esp_mqtt_task(void *pv)
             }
 
             // resend all non-transmitted messages first
+            MQTT_OUTBOX_LOCK(client);
             outbox_item_handle_t item = outbox_dequeue(client->outbox, QUEUED, NULL);
 #ifdef MQTT_PROTOCOL_5
 
@@ -2095,38 +2149,47 @@ static void esp_mqtt_task(void *pv)
             }
 
 #endif
+            MQTT_OUTBOX_UNLOCK(client);
 
             if (item) {
                 if (mqtt_resend_queued(client, item) == ESP_OK) {
-                    if (client->mqtt_state.pending_msg_type == MQTT_MSG_TYPE_PUBLISH && client->mqtt_state.pending_publish_qos == 0) {
+                    MQTT_OUTBOX_LOCK(client);
+
+                    if (client->mqtt_state.connection.outbound_message.type == MQTT_MSG_TYPE_PUBLISH && client->mqtt_state.connection.outbound_message.qos == 0) {
                         // delete all qos0 publish messages once we process them
                         if (outbox_delete_item(client->outbox, item) != ESP_OK) {
                             ESP_LOGE(TAG, "Failed to remove queued qos0 message from the outbox");
                         }
                     } else {
-                        outbox_set_tick(client->outbox, client->mqtt_state.pending_msg_id, platform_tick_get_ms());
-                        outbox_set_pending(client->outbox, client->mqtt_state.pending_msg_id, TRANSMITTED);
+                        outbox_set_tick(client->outbox, client->mqtt_state.connection.outbound_message.id, platform_tick_get_ms());
+                        outbox_set_pending(client->outbox, client->mqtt_state.connection.outbound_message.id, TRANSMITTED);
 #ifdef MQTT_PROTOCOL_5
 
-                        if (client->mqtt_state.pending_msg_type == MQTT_MSG_TYPE_PUBLISH &&
+                        if (client->mqtt_state.connection.outbound_message.type == MQTT_MSG_TYPE_PUBLISH &&
                                 client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
                             esp_mqtt5_increment_packet_counter(client);
                         }
 
 #endif
                     }
+
+                    MQTT_OUTBOX_UNLOCK(client);
                 }
 
                 // resend other "transmitted" messages after 1s
             } else if (has_timed_out(last_retransmit, client->config->message_retransmit_timeout)) {
                 last_retransmit = platform_tick_get_ms();
+                MQTT_OUTBOX_LOCK(client);
                 item = outbox_dequeue(client->outbox, TRANSMITTED, &msg_tick);
+                MQTT_OUTBOX_UNLOCK(client);
 
                 if (item && (last_retransmit - msg_tick > client->config->message_retransmit_timeout))  {
                     mqtt_resend_queued(client, item);
                 }
 
+                MQTT_OUTBOX_LOCK(client);
                 item = outbox_dequeue(client->outbox, ACKNOWLEDGED, &msg_tick);
+                MQTT_OUTBOX_UNLOCK(client);
 
                 if (item && (last_retransmit - msg_tick > client->config->message_retransmit_timeout))  {
                     mqtt_resend_pubrel(client, item);
@@ -2138,7 +2201,7 @@ static void esp_mqtt_task(void *pv)
             }
 
             if (client->config->refresh_connection_after_ms &&
-                    has_timed_out(client->refresh_connection_tick, client->config->refresh_connection_after_ms)) {
+                    has_timed_out(client->tick.refresh_connection, client->config->refresh_connection_after_ms)) {
                 ESP_LOGD(TAG, "Refreshing the connection...");
                 esp_mqtt_abort_connection(client);
                 client->state = MQTT_STATE_INIT;
@@ -2154,15 +2217,15 @@ static void esp_mqtt_task(void *pv)
                 ESP_LOGD(TAG, "Reconnecting per user request...");
                 break;
             } else if (client->config->auto_reconnect &&
-                       platform_tick_get_ms() - client->reconnect_tick > client->wait_timeout_ms) {
+                       platform_tick_get_ms() - client->tick.reconnect > client->wait_timeout_ms) {
                 client->state = MQTT_STATE_INIT;
-                client->reconnect_tick = platform_tick_get_ms();
+                client->tick.reconnect = platform_tick_get_ms();
                 ESP_LOGD(TAG, "Reconnecting...");
                 break;
             }
 
             MQTT_API_UNLOCK(client);
-            xEventGroupWaitBits(client->status_bits, RECONNECT_BIT, false, true,
+            xEventGroupWaitBits(client->status_bits, RECONNECT_BIT | STOP_REQ_BIT, false, false,
                                 max_poll_timeout(client, client->wait_timeout_ms / 2 / portTICK_PERIOD_MS));
             // continue the while loop instead of break, as the mutex is unlocked
             continue;
@@ -2175,16 +2238,22 @@ static void esp_mqtt_task(void *pv)
         MQTT_API_UNLOCK(client);
 
         if (MQTT_STATE_CONNECTED == client->state) {
-            if (esp_transport_poll_read(client->transport, max_poll_timeout(client, MQTT_POLL_READ_TIMEOUT_MS)) < 0) {
+            if (esp_transport_poll_read(client->transport.handle, max_poll_timeout(client, MQTT_POLL_READ_TIMEOUT_MS)) < 0) {
                 ESP_LOGE(TAG, "Poll read error: %d, aborting connection", errno);
                 esp_mqtt_abort_connection(client);
             }
         }
     }
 
-    esp_transport_close(client->transport);
+    esp_transport_close(client->transport.handle);
+    MQTT_API_LOCK(client);
+    MQTT_OUTBOX_LOCK(client);
     outbox_delete_all_items(client->outbox);
+    MQTT_OUTBOX_UNLOCK(client);
     client->state = MQTT_STATE_DISCONNECTED;
+    client->task_handle = NULL;
+    atomic_store(&client->task_running, false);
+    MQTT_API_UNLOCK(client);
     xEventGroupSetBits(client->status_bits, STOPPED_BIT);
 #if MQTT_TASK_STACK_ON_EXTERNAL_MEMORY
     vTaskDeleteWithCaps(NULL);
@@ -2209,6 +2278,7 @@ esp_err_t esp_mqtt_client_start(esp_mqtt_client_handle_t client)
     }
 
     esp_err_t err = ESP_OK;
+    client->state = MQTT_STATE_INIT;
 #if MQTT_CORE_SELECTION_ENABLED
     ESP_LOGD(TAG, "Core selection enabled on %u", MQTT_TASK_CORE);
 #else
@@ -2232,6 +2302,7 @@ esp_err_t esp_mqtt_client_start(esp_mqtt_client_handle_t client)
     }
 
 #endif
+    atomic_store(&client->task_running, err == ESP_OK);
     MQTT_API_UNLOCK(client);
     return err;
 }
@@ -2272,7 +2343,7 @@ static esp_err_t send_disconnect_msg(esp_mqtt_client_handle_t client)
     // Notify the broker we are disconnecting
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
-        mqtt5_msg_disconnect(&client->mqtt_state.connection, &client->mqtt5_config->disconnect_property_info);
+        mqtt5_msg_disconnect(&client->mqtt_state.connection.outbound_message, &client->mqtt5_config->disconnect_property_info);
 
         if (client->mqtt_state.connection.outbound_message.length) {
             esp_mqtt5_client_delete_user_property(client->mqtt5_config->disconnect_property_info.user_property);
@@ -2282,7 +2353,7 @@ static esp_err_t send_disconnect_msg(esp_mqtt_client_handle_t client)
 
 #endif
     } else {
-        mqtt_msg_disconnect(&client->mqtt_state.connection);
+        mqtt_msg_disconnect(&client->mqtt_state.connection.outbound_message);
     }
 
     if (client->mqtt_state.connection.outbound_message.length == 0) {
@@ -2290,7 +2361,7 @@ static esp_err_t send_disconnect_msg(esp_mqtt_client_handle_t client)
         return ESP_FAIL;
     }
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
         ESP_LOGE(TAG, "Error sending disconnect message");
     }
 
@@ -2323,6 +2394,7 @@ esp_err_t esp_mqtt_client_stop(esp_mqtt_client_handle_t client)
 
         client->run = false;
         client->state = MQTT_STATE_DISCONNECTED;
+        xEventGroupSetBits(client->status_bits, STOP_REQ_BIT);
         MQTT_API_UNLOCK(client);
         xEventGroupWaitBits(client->status_bits, STOPPED_BIT, false, true, portMAX_DELAY);
         return ESP_OK;
@@ -2335,20 +2407,212 @@ esp_err_t esp_mqtt_client_stop(esp_mqtt_client_handle_t client)
 
 static esp_err_t esp_mqtt_client_ping(esp_mqtt_client_handle_t client)
 {
-    mqtt_msg_pingreq(&client->mqtt_state.connection);
+    mqtt_msg_pingreq(&client->mqtt_state.connection.outbound_message);
 
     if (client->mqtt_state.connection.outbound_message.length == 0) {
         ESP_LOGE(TAG, "Ping message cannot be created");
         return ESP_FAIL;
     }
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (esp_mqtt_write(client, &client->mqtt_state.connection.outbound_message) != ESP_OK) {
         ESP_LOGE(TAG, "Error sending ping");
         return ESP_FAIL;
     }
 
     ESP_LOGD(TAG, "Sent PING successful");
     return ESP_OK;
+}
+
+static uint16_t mqtt_client_next_message_id(_Atomic uint16_t *last_message_id)
+{
+#if MQTT_MSG_ID_INCREMENTAL
+    uint16_t current = atomic_load(last_message_id);
+
+    while (true) {
+        uint16_t next = (uint16_t)(current + 1);
+
+        if (next == 0) {
+            next = 1;
+        }
+
+        if (atomic_compare_exchange_weak(last_message_id, &current, next)) {
+            return next;
+        }
+    }
+
+#else
+    (void)last_message_id;
+    uint16_t message_id = 0;
+
+    while (message_id == 0) {
+        message_id = platform_random(65535);
+    }
+
+    return message_id;
+#endif
+}
+
+typedef struct {
+    const char *topic;
+    const char *data;
+    size_t len;
+    int qos;
+    int retain;
+    const esp_mqtt5_publish_property_config_t *property;
+    const char *resp_info;
+} mqtt_publish_parameters_t;
+
+static int mqtt_encode_publish(mqtt_message_t *message, _Atomic uint16_t *last_message_id,
+                               esp_mqtt_protocol_ver_t protocol_ver, mqtt_publish_parameters_t publish_parameters)
+{
+    uint16_t pending_msg_id = publish_parameters.qos > 0 ? mqtt_client_next_message_id(last_message_id) : 0;
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+#ifdef MQTT_PROTOCOL_5
+        mqtt5_msg_publish(message,
+                          publish_parameters.topic, publish_parameters.data, (int)publish_parameters.len,
+                          publish_parameters.qos, publish_parameters.retain,
+                          pending_msg_id, publish_parameters.property, publish_parameters.resp_info);
+#endif
+    } else {
+        mqtt_msg_publish(message,
+                         publish_parameters.topic, publish_parameters.data, (int)publish_parameters.len,
+                         publish_parameters.qos, publish_parameters.retain,
+                         pending_msg_id);
+    }
+
+    if (message->length == 0) {
+        ESP_LOGE(TAG, "Publish message cannot be created");
+        return -1;
+    }
+
+    message->id = pending_msg_id;
+    message->type = MQTT_MSG_TYPE_PUBLISH;
+    message->qos = publish_parameters.qos;
+    return pending_msg_id;
+}
+
+static size_t mqtt_publish_required_size(esp_mqtt_protocol_ver_t protocol_ver, mqtt_publish_parameters_t publish_parameters)
+{
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+#ifdef MQTT_PROTOCOL_5
+        return mqtt5_msg_publish_required_size(publish_parameters.topic, publish_parameters.len, publish_parameters.qos,
+                                               publish_parameters.property, publish_parameters.resp_info);
+#else
+        return 0;
+#endif
+    }
+
+    return mqtt_msg_publish_required_size(publish_parameters.topic, publish_parameters.len, publish_parameters.qos);
+}
+
+static mqtt_message_t *mqtt_create_publish(_Atomic uint16_t *last_message_id, esp_mqtt_protocol_ver_t protocol_ver,
+                                           mqtt_publish_parameters_t publish_parameters, size_t required_size)
+{
+    mqtt_message_t *message = mqtt_msg_create(required_size);
+
+    if (!message) {
+        ESP_LOGE(TAG, "Publish message cannot be allocated");
+        return NULL;
+    }
+
+    if (mqtt_encode_publish(message, last_message_id, protocol_ver, publish_parameters) < 0) {
+        mqtt_msg_destroy(message);
+        return NULL;
+    }
+
+    return message;
+}
+
+static size_t mqtt_subscribe_required_size(esp_mqtt_protocol_ver_t protocol_ver,
+                                           const esp_mqtt_topic_t *topic_list, int size,
+                                           const esp_mqtt5_subscribe_property_config_t *property)
+{
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+#ifdef MQTT_PROTOCOL_5
+        return mqtt5_msg_subscribe_required_size(topic_list, size, property);
+#else
+        (void)property;
+        return 0;
+#endif
+    }
+
+    (void)property;
+    return mqtt_msg_subscribe_required_size(topic_list, size);
+}
+
+static mqtt_message_t *mqtt_create_subscribe(_Atomic uint16_t *last_message_id, esp_mqtt_protocol_ver_t protocol_ver,
+                                             const esp_mqtt_topic_t *topic_list, int size,
+                                             const esp_mqtt5_subscribe_property_config_t *property, size_t required_size)
+{
+    mqtt_message_t *message = mqtt_msg_create(required_size);
+
+    if (!message) {
+        return NULL;
+    }
+
+    uint16_t message_id = mqtt_client_next_message_id(last_message_id);
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+#ifdef MQTT_PROTOCOL_5
+        mqtt5_msg_subscribe(message, topic_list, size, message_id, property);
+#else
+        (void)property;
+#endif
+    } else {
+        (void)property;
+        mqtt_msg_subscribe(message, topic_list, size, message_id);
+    }
+
+    if (message->length == 0) {
+        mqtt_msg_destroy(message);
+        return NULL;
+    }
+
+    message->id = message_id;
+    message->type = mqtt_get_type(message->data);
+    return message;
+}
+
+static mqtt_message_t *mqtt_create_unsubscribe(_Atomic uint16_t *last_message_id, esp_mqtt_protocol_ver_t protocol_ver,
+                                               const char *topic, const esp_mqtt5_unsubscribe_property_config_t *property)
+{
+    mqtt_message_t *message = NULL;
+    uint16_t message_id = mqtt_client_next_message_id(last_message_id);
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+#ifdef MQTT_PROTOCOL_5
+        size_t required_size = mqtt5_msg_unsubscribe_required_size(topic, property);
+        message = required_size ? mqtt_msg_create(required_size) : NULL;
+
+        if (message) {
+            mqtt5_msg_unsubscribe(message, topic, message_id, property);
+        }
+
+#else
+        (void)property;
+#endif
+    } else {
+        (void)property;
+        size_t required_size = mqtt_msg_unsubscribe_required_size(topic);
+        message = required_size ? mqtt_msg_create(required_size) : NULL;
+
+        if (message) {
+            mqtt_msg_unsubscribe(message, topic, message_id);
+        }
+    }
+
+    if (message && message->length == 0) {
+        mqtt_msg_destroy(message);
+        message = NULL;
+    }
+
+    if (message) {
+        message->id = message_id;
+        message->type = mqtt_get_type(message->data);
+    }
+
+    return message;
 }
 
 int esp_mqtt_client_subscribe_multiple(esp_mqtt_client_handle_t client,
@@ -2359,8 +2623,8 @@ int esp_mqtt_client_subscribe_multiple(esp_mqtt_client_handle_t client,
         return -1;
     }
 
-    if (client->config->outbox_limit > 0 && outbox_get_size(client->outbox) > client->config->outbox_limit) {
-        return -2;
+    if (!topic_list || size <= 0) {
+        return -1;
     }
 
     if (client->state != MQTT_STATE_CONNECTED) {
@@ -2369,10 +2633,10 @@ int esp_mqtt_client_subscribe_multiple(esp_mqtt_client_handle_t client,
     }
 
     MQTT_API_LOCK(client);
-    // Reset pending state to avoid inheriting previous PUBLISH QoS or type
-    mqtt_reset_pending_message(client);
+    esp_mqtt_protocol_ver_t protocol_ver = client->mqtt_state.connection.information.protocol_ver;
+    const esp_mqtt5_subscribe_property_config_t *property = NULL;
 
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
 #ifdef MQTT_PROTOCOL_5
         int max_qos = topic_list[0].qos;
 
@@ -2384,49 +2648,96 @@ int esp_mqtt_client_subscribe_multiple(esp_mqtt_client_handle_t client,
 
         if (esp_mqtt5_client_subscribe_check(client, max_qos) != ESP_OK) {
             ESP_LOGI(TAG, "MQTT5 subscribe check fail: QoS %d not accepted by broker ", max_qos);
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
             MQTT_API_UNLOCK(client);
             return -1;
         }
 
-        mqtt5_msg_subscribe(&client->mqtt_state.connection,
-                            topic_list, size,
-                            &client->mqtt_state.pending_msg_id, client->mqtt5_config->subscribe_property_info);
+        property = esp_mqtt5_staged_property_get(&client->mqtt5_config->subscribe_property);
+#endif
+    }
 
-        if (client->mqtt_state.connection.outbound_message.length) {
-            client->mqtt5_config->subscribe_property_info = NULL;
+    size_t required_size = mqtt_subscribe_required_size(protocol_ver, topic_list, size, property);
+
+    if (required_size == 0) {
+        ESP_LOGE(TAG, "Subscribe message cannot be created");
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
         }
 
 #endif
-    } else {
-        mqtt_msg_subscribe(&client->mqtt_state.connection,
-                           topic_list, size,
-                           &client->mqtt_state.pending_msg_id);
+        MQTT_API_UNLOCK(client);
+        return -1;
     }
 
-    if (client->mqtt_state.connection.outbound_message.length == 0) {
+    MQTT_OUTBOX_LOCK(client);
+    bool fits = mqtt_outbox_has_capacity(client->outbox, client->config->outbox_limit, required_size);
+    MQTT_OUTBOX_UNLOCK(client);
+
+    if (!fits) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
+        }
+
+#endif
+        MQTT_API_UNLOCK(client);
+        return -2;
+    }
+
+    mqtt_message_t *message = mqtt_create_subscribe(&client->last_message_id, protocol_ver, topic_list, size, property,
+                                                    required_size);
+
+    if (!message) {
         ESP_LOGE(TAG, "Subscribe message cannot be created");
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
+        }
+
+#endif
         MQTT_API_UNLOCK(client);
         return -1;
     }
 
-    client->mqtt_state.pending_msg_type = mqtt_get_type(client->mqtt_state.connection.outbound_message.data);
+    int pending_msg_id = message->id;
+    outbox_item_handle_t item = NULL;
+    MQTT_OUTBOX_LOCK(client);
+    int store_result = mqtt_outbox_store(client->outbox, client->config->outbox_limit, message, TRANSMITTED, &item);
+    MQTT_OUTBOX_UNLOCK(client);
 
-    //move pending msg to outbox (if have)
-    if (!mqtt_enqueue(client, NULL, 0)) {
+    if (store_result != 0) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
+        }
+
+#endif
         MQTT_API_UNLOCK(client);
-        return -1;
+        mqtt_msg_destroy(message);
+        return store_result;
     }
 
-    outbox_set_pending(client->outbox, client->mqtt_state.pending_msg_id, TRANSMITTED);// handle error
+#ifdef MQTT_PROTOCOL_5
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        esp_mqtt5_staged_property_clear(&client->mqtt5_config->subscribe_property);
+    }
+
+#endif
+
+    if (mqtt_write_item_from_outbox(client, item) != ESP_OK) {
         ESP_LOGE(TAG, "Error to send subscribe message, first topic: %s, qos: %d", topic_list[0].filter, topic_list[0].qos);
         MQTT_API_UNLOCK(client);
         return -1;
     }
 
-    ESP_LOGD(TAG, "Sent subscribe, first topic=%s, id: %d", topic_list[0].filter, client->mqtt_state.pending_msg_id);
-    int pending_msg_id = client->mqtt_state.pending_msg_id;
+    ESP_LOGD(TAG, "Sent subscribe, first topic=%s, id: %d", topic_list[0].filter, pending_msg_id);
     MQTT_API_UNLOCK(client);
     return pending_msg_id;
 }
@@ -2449,120 +2760,96 @@ int esp_mqtt_client_unsubscribe(esp_mqtt_client_handle_t client, const char *top
     }
 
     MQTT_API_LOCK(client);
-    // Reset pending state to avoid inheriting previous PUBLISH QoS or type
-    mqtt_reset_pending_message(client);
-
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
+    esp_mqtt_protocol_ver_t protocol_ver = client->mqtt_state.connection.information.protocol_ver;
+    const esp_mqtt5_unsubscribe_property_config_t *property = NULL;
 #ifdef MQTT_PROTOCOL_5
-        mqtt5_msg_unsubscribe(&client->mqtt_state.connection,
-                              topic,
-                              &client->mqtt_state.pending_msg_id, client->mqtt5_config->unsubscribe_property_info);
 
-        if (client->mqtt_state.connection.outbound_message.length) {
-            client->mqtt5_config->unsubscribe_property_info = NULL;
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        property = esp_mqtt5_staged_property_get(&client->mqtt5_config->unsubscribe_property);
+    }
+
+#endif
+    mqtt_message_t *message = mqtt_create_unsubscribe(&client->last_message_id, protocol_ver, topic, property);
+
+    if (!message) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->unsubscribe_property);
         }
 
 #endif
-    } else {
-        mqtt_msg_unsubscribe(&client->mqtt_state.connection,
-                             topic,
-                             &client->mqtt_state.pending_msg_id);
-    }
-
-    if (client->mqtt_state.connection.outbound_message.length == 0) {
         MQTT_API_UNLOCK(client);
-        ESP_LOGE(TAG, "Unubscribe message cannot be created");
+        ESP_LOGE(TAG, "Unsubscribe message cannot be created");
         return -1;
     }
 
-    ESP_LOGD(TAG, "unsubscribe, topic\"%s\", id: %d", topic, client->mqtt_state.pending_msg_id);
-    client->mqtt_state.pending_msg_type = mqtt_get_type(client->mqtt_state.connection.outbound_message.data);
+    int pending_msg_id = message->id;
+    outbox_item_handle_t item = NULL;
+    ESP_LOGD(TAG, "unsubscribe, topic\"%s\", id: %d", topic, pending_msg_id);
+    MQTT_OUTBOX_LOCK(client);
+    int store_result = mqtt_outbox_store(client->outbox, 0, message, TRANSMITTED, &item);
+    MQTT_OUTBOX_UNLOCK(client);
 
-    if (!mqtt_enqueue(client, NULL, 0)) {
+    if (store_result != 0) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->unsubscribe_property);
+        }
+
+#endif
         MQTT_API_UNLOCK(client);
+        mqtt_msg_destroy(message);
         return -1;
     }
 
-    outbox_set_pending(client->outbox, client->mqtt_state.pending_msg_id, TRANSMITTED); //handle error
+#ifdef MQTT_PROTOCOL_5
 
-    if (esp_mqtt_write(client) != ESP_OK) {
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        esp_mqtt5_staged_property_clear(&client->mqtt5_config->unsubscribe_property);
+    }
+
+#endif
+
+    if (mqtt_write_item_from_outbox(client, item) != ESP_OK) {
         ESP_LOGE(TAG, "Error to unsubscribe topic=%s", topic);
         MQTT_API_UNLOCK(client);
         return -1;
     }
 
-    ESP_LOGD(TAG, "Sent Unsubscribe topic=%s, id: %d, successful", topic, client->mqtt_state.pending_msg_id);
-    int pending_msg_id = client->mqtt_state.pending_msg_id;
+    ESP_LOGD(TAG, "Sent Unsubscribe topic=%s, id: %d, successful", topic, pending_msg_id);
     MQTT_API_UNLOCK(client);
     return pending_msg_id;
 }
 
-static int make_publish(esp_mqtt_client_handle_t client, const char *topic, const char *data,
-                        int len, int qos, int retain)
+static esp_err_t mqtt_publish_fragmented(esp_mqtt_client_handle_t client, const char *data, int len)
 {
-    uint16_t pending_msg_id = 0;
+    mqtt_connection_t *connection = &client->mqtt_state.connection;
+    int remaining_len = len;
+    const char *current_data = data;
 
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-#ifdef MQTT_PROTOCOL_5
-        mqtt5_msg_publish(&client->mqtt_state.connection,
-                          topic, data, len,
-                          qos, retain,
-                          &pending_msg_id, client->mqtt5_config->publish_property_info,
-                          client->mqtt5_config->server_resp_property_info.response_info);
-
-        if (client->mqtt_state.connection.outbound_message.length) {
-            client->mqtt5_config->publish_property_info = NULL;
+    while (true) {
+        if (esp_mqtt_write(client, &connection->outbound_message) != ESP_OK) {
+            return ESP_FAIL;
         }
 
-#endif
-    } else {
-        mqtt_msg_publish(&client->mqtt_state.connection,
-                         topic, data, len,
-                         qos, retain,
-                         &pending_msg_id);
-    }
+        int data_sent = connection->outbound_message.length - connection->outbound_message.fragmented_msg_data_offset;
+        connection->outbound_message.fragmented_msg_data_offset = 0;
+        connection->outbound_message.fragmented_msg_total_length = 0;
+        remaining_len -= data_sent;
+        current_data += data_sent;
 
-    if (client->mqtt_state.connection.outbound_message.length == 0) {
-        ESP_LOGE(TAG, "Publish message cannot be created");
-        return -1;
-    }
-
-    return pending_msg_id;
-}
-static inline int mqtt_client_enqueue_publish(esp_mqtt_client_handle_t client, const char *topic, const char *data,
-                                              int len, int qos, int retain, bool store)
-{
-    int pending_msg_id = make_publish(client, topic, data, len, qos, retain);
-
-    if (pending_msg_id < 0) {
-        return -1;
-    }
-
-    /* We have to set as pending all the qos>0 messages */
-    //TODO: client->mqtt_state.outbound_message = publish_msg;
-    if (qos > 0 || store) {
-        client->mqtt_state.pending_msg_type = mqtt_get_type(client->mqtt_state.connection.outbound_message.data);
-        client->mqtt_state.pending_msg_id = pending_msg_id;
-        client->mqtt_state.pending_publish_qos = qos;
-
-        // by default store as QUEUED (not transmitted yet) only for messages which would fit outbound buffer
-        if (client->mqtt_state.connection.outbound_message.fragmented_msg_total_length == 0) {
-            if (!mqtt_enqueue(client, NULL, 0)) {
-                return -1;
-            }
-        } else {
-            int first_fragment = client->mqtt_state.connection.outbound_message.length -
-                                 client->mqtt_state.connection.outbound_message.fragmented_msg_data_offset;
-
-            if (!mqtt_enqueue(client, ((uint8_t *)data) + first_fragment, len - first_fragment)) {
-                return -1;
-            }
-
-            client->mqtt_state.connection.outbound_message.fragmented_msg_total_length = 0;
+        if (remaining_len <= 0) {
+            return ESP_OK;
         }
-    }
 
-    return pending_msg_id;
+        ESP_LOGD(TAG, "Sending fragmented message, remains to send %d bytes of %d", remaining_len, len);
+        int write_len = remaining_len > connection->outbound_message.buffer_length ? connection->outbound_message.buffer_length : remaining_len;
+        memcpy(connection->outbound_message.buffer, current_data, write_len);
+        connection->outbound_message.data = connection->outbound_message.buffer;
+        connection->outbound_message.length = write_len;
+    }
 }
 
 int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, const char *data, int len, int qos,
@@ -2582,17 +2869,7 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, 
 
 #endif
     MQTT_API_LOCK(client);
-#ifdef MQTT_PROTOCOL_5
-
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        if (esp_mqtt5_client_publish_check(client, qos, retain) != ESP_OK) {
-            ESP_LOGI(TAG, "MQTT5 publish check fail");
-            MQTT_API_UNLOCK(client);
-            return -1;
-        }
-    }
-
-#endif
+    esp_mqtt_protocol_ver_t protocol_ver = client->mqtt_state.connection.information.protocol_ver;
 
     /* Acceptable publish messages:
         data == NULL, len == 0: publish null message
@@ -2600,23 +2877,161 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, 
         data valid,   len >  0: publish data with defined length
      */
     if (len <= 0 && data != NULL) {
-        len = strlen(data);
-    }
+        size_t data_length = strlen(data);
 
-    if (client->config->outbox_limit > 0 && qos > 0) {
-        if (len + outbox_get_size(client->outbox) > client->config->outbox_limit) {
+        if (data_length > (size_t)INT_MAX) {
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                MQTT5_STATE_LOCK(client);
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
             MQTT_API_UNLOCK(client);
-            return -2;
+            return -1;
         }
+
+        len = (int)data_length;
     }
 
-    int pending_msg_id = mqtt_client_enqueue_publish(client, topic, data, len, qos, retain, false);
+    if (len < 0 || (!data && len > 0)) {
+#ifdef MQTT_PROTOCOL_5
 
-    if (pending_msg_id < 0) {
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            MQTT5_STATE_LOCK(client);
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+            MQTT5_STATE_UNLOCK(client);
+        }
+
+#endif
         MQTT_API_UNLOCK(client);
         return -1;
     }
 
+    mqtt_publish_parameters_t publish = {
+        .topic = topic,
+        .data = data,
+        .len = (size_t)len,
+        .qos = qos,
+        .retain = retain,
+    };
+#ifdef MQTT_PROTOCOL_5
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        MQTT5_STATE_LOCK(client);
+
+        if (esp_mqtt5_client_publish_check(client, qos, retain) != ESP_OK) {
+            ESP_LOGI(TAG, "MQTT5 publish check fail");
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+            MQTT5_STATE_UNLOCK(client);
+            MQTT_API_UNLOCK(client);
+            return -1;
+        }
+
+        publish.property = esp_mqtt5_staged_property_get(&client->mqtt5_config->publish_property);
+        publish.resp_info = client->mqtt5_config->server_resp_property_info.response_info;
+    }
+
+#endif
+    mqtt_message_t *message = NULL;
+    outbox_item_handle_t item = NULL;
+    int pending_msg_id;
+
+    if (qos > 0) {
+        size_t required_size = mqtt_publish_required_size(protocol_ver, publish);
+
+        if (required_size == 0) {
+            ESP_LOGE(TAG, "Publish message cannot be created");
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
+            MQTT_API_UNLOCK(client);
+            return -1;
+        }
+
+        MQTT_OUTBOX_LOCK(client);
+        bool fits = mqtt_outbox_has_capacity(client->outbox, client->config->outbox_limit, required_size);
+        MQTT_OUTBOX_UNLOCK(client);
+
+        if (!fits) {
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
+            MQTT_API_UNLOCK(client);
+            return -2;
+        }
+
+        message = mqtt_create_publish(&client->last_message_id, protocol_ver, publish, required_size);
+
+        if (!message) {
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
+            MQTT_API_UNLOCK(client);
+            return -1;
+        }
+
+        pending_msg_id = message->id;
+        MQTT_OUTBOX_LOCK(client);
+        int stored = mqtt_outbox_store(client->outbox, client->config->outbox_limit, message, QUEUED, &item);
+        MQTT_OUTBOX_UNLOCK(client);
+
+        if (stored != 0) {
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
+            MQTT_API_UNLOCK(client);
+            mqtt_msg_destroy(message);
+            return stored;
+        }
+    } else {
+        pending_msg_id = mqtt_encode_publish(&client->mqtt_state.connection.outbound_message, &client->last_message_id,
+                                             protocol_ver, publish);
+
+        if (pending_msg_id < 0) {
+#ifdef MQTT_PROTOCOL_5
+
+            if (protocol_ver == MQTT_PROTOCOL_V_5) {
+                esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+                MQTT5_STATE_UNLOCK(client);
+            }
+
+#endif
+            MQTT_API_UNLOCK(client);
+            return -1;
+        }
+    }
+
+#ifdef MQTT_PROTOCOL_5
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+        MQTT5_STATE_UNLOCK(client);
+    }
+
+#endif
     int ret = 0;
 
     /* Skip sending if not connected (rely on resending) */
@@ -2634,7 +3049,7 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, 
 
 #ifdef MQTT_PROTOCOL_5
 
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5 && qos > 0) {
+    if (protocol_ver == MQTT_PROTOCOL_V_5 && qos > 0) {
         if (esp_mqtt5_client_check_inflight_maximum(client) != ESP_OK) {
             ESP_LOGW(TAG, "Unable to publish now: maximum inflight messages reached");
             MQTT_API_UNLOCK(client);
@@ -2643,50 +3058,32 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, 
     }
 
 #endif
-    /* Provide support for sending fragmented message if it doesn't fit buffer */
-    int remaining_len = len;
-    const char *current_data = data;
-    bool sending = true;
 
-    while (sending)  {
-        if (esp_mqtt_write(client) != ESP_OK) {
+    if (item) {
+        if (mqtt_write_item_from_outbox(client, item) != ESP_OK) {
             esp_mqtt_abort_connection(client);
             ret = -1;
             goto cannot_publish;
         }
-
-        int data_sent = client->mqtt_state.connection.outbound_message.length -
-                        client->mqtt_state.connection.outbound_message.fragmented_msg_data_offset;
-        client->mqtt_state.connection.outbound_message.fragmented_msg_data_offset = 0;
-        client->mqtt_state.connection.outbound_message.fragmented_msg_total_length = 0;
-        remaining_len -= data_sent;
-        current_data +=  data_sent;
-
-        if (remaining_len > 0) {
-            mqtt_connection_t *connection = &client->mqtt_state.connection;
-            ESP_LOGD(TAG, "Sending fragmented message, remains to send %d bytes of %d", remaining_len, len);
-            int write_len = remaining_len > connection->buffer_length ? connection->buffer_length : remaining_len;
-            memcpy(connection->buffer, current_data, write_len);
-            connection->outbound_message.data = connection->buffer;
-            connection->outbound_message.length = write_len;
-            sending = true;
-        } else {
-            // Message was sent correctly
-            sending = false;
-        }
+    } else if (mqtt_publish_fragmented(client, data, len) != ESP_OK) {
+        esp_mqtt_abort_connection(client);
+        ret = -1;
+        goto cannot_publish;
     }
 
     if (qos > 0) {
 #ifdef MQTT_PROTOCOL_5
 
-        if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
             esp_mqtt5_increment_packet_counter(client);
         }
 
 #endif
         //Tick is set after transmit to avoid retransmitting too early due slow network speed / big messages
+        MQTT_OUTBOX_LOCK(client);
         outbox_set_tick(client->outbox, pending_msg_id, platform_tick_get_ms());
         outbox_set_pending(client->outbox, pending_msg_id, TRANSMITTED);
+        MQTT_OUTBOX_UNLOCK(client);
     }
 
     MQTT_API_UNLOCK(client);
@@ -2706,8 +3103,14 @@ cannot_publish:
 int esp_mqtt_client_enqueue(esp_mqtt_client_handle_t client, const char *topic, const char *data, int len, int qos,
                             int retain, bool store)
 {
-    if (!client) {
-        ESP_LOGE(TAG, "Client was not initialized");
+    if (!client || qos < 0 || qos > 2 || (qos == 0 && !store)) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (client) {
+            mqtt_enqueue_clear_staged_on_fail(client);
+        }
+
+#endif
         return -1;
     }
 
@@ -2717,38 +3120,110 @@ int esp_mqtt_client_enqueue(esp_mqtt_client_handle_t client, const char *topic, 
         data valid,   len >  0: publish data with defined length
      */
     if (len <= 0 && data != NULL) {
-        len = strlen(data);
-    }
+        size_t data_length = strlen(data);
 
-    if (client->config->outbox_limit > 0) {
-        if (len + outbox_get_size(client->outbox) > client->config->outbox_limit) {
-            return -2;
-        }
-    }
-
-    MQTT_API_LOCK(client);
+        if (data_length > (size_t)INT_MAX) {
 #ifdef MQTT_PROTOCOL_5
-
-    if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        if (esp_mqtt5_client_publish_check(client, qos, retain) != ESP_OK) {
-            ESP_LOGI(TAG, "esp_mqtt_client_enqueue check fail");
-            MQTT_API_UNLOCK(client);
+            mqtt_enqueue_clear_staged_on_fail(client);
+#endif
             return -1;
         }
+
+        len = (int)data_length;
+    }
+
+    if (len < 0 || (!data && len > 0)) {
+#ifdef MQTT_PROTOCOL_5
+        mqtt_enqueue_clear_staged_on_fail(client);
+#endif
+        return -1;
+    }
+
+    esp_mqtt_protocol_ver_t protocol_ver = client->mqtt_state.connection.information.protocol_ver;
+    mqtt_publish_parameters_t publish = {
+        .topic = topic,
+        .data = data,
+        .len = (size_t)len,
+        .qos = qos,
+        .retain = retain,
+    };
+#ifdef MQTT_PROTOCOL_5
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        MQTT5_STATE_LOCK(client);
+
+        if (esp_mqtt5_client_publish_check(client, qos, retain) != ESP_OK) {
+            ESP_LOGI(TAG, "esp_mqtt_client_enqueue check fail");
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+            MQTT5_STATE_UNLOCK(client);
+            return -1;
+        }
+
+        publish.property = esp_mqtt5_staged_property_get(&client->mqtt5_config->publish_property);
+        publish.resp_info = client->mqtt5_config->server_resp_property_info.response_info;
     }
 
 #endif
-    int ret = mqtt_client_enqueue_publish(client, topic, data, len, qos, retain, store);
-    MQTT_API_UNLOCK(client);
+    size_t required_size = mqtt_publish_required_size(protocol_ver, publish);
 
-    if (ret == 0 && store == false) {
-        // messages with qos=0 are not enqueued if not overridden by store_in_outobx -> indicate as error
+    if (required_size == 0) {
+        ESP_LOGE(TAG, "Publish message cannot be created");
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+            MQTT5_STATE_UNLOCK(client);
+        }
+
+#endif
         return -1;
+    }
+
+    /* Enqueue does not hold the API lock, so the outbox size is read under the outbox lock.
+       The message is allocated after the lock is released. The store below checks again. */
+    MQTT_OUTBOX_LOCK(client);
+    bool fits = mqtt_outbox_has_capacity(client->outbox, client->config->outbox_limit, required_size);
+    MQTT_OUTBOX_UNLOCK(client);
+
+    if (!fits) {
+#ifdef MQTT_PROTOCOL_5
+
+        if (protocol_ver == MQTT_PROTOCOL_V_5) {
+            esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+            MQTT5_STATE_UNLOCK(client);
+        }
+
+#endif
+        return -2;
+    }
+
+    mqtt_message_t *message = mqtt_create_publish(&client->last_message_id, protocol_ver, publish, required_size);
+#ifdef MQTT_PROTOCOL_5
+
+    if (protocol_ver == MQTT_PROTOCOL_V_5) {
+        esp_mqtt5_staged_property_clear(&client->mqtt5_config->publish_property);
+        MQTT5_STATE_UNLOCK(client);
+    }
+
+#endif
+
+    if (!message) {
+        return -1;
+    }
+
+    /* The MQTT task may send and free the message as soon as it is stored. */
+    int ret = message->id;
+    MQTT_OUTBOX_LOCK(client);
+    int stored = mqtt_outbox_store(client->outbox, client->config->outbox_limit, message, QUEUED, NULL);
+    MQTT_OUTBOX_UNLOCK(client);
+
+    if (stored != 0) {
+        mqtt_msg_destroy(message);
+        return stored;
     }
 
     return ret;
 }
-
 esp_err_t esp_mqtt_client_register_event(esp_mqtt_client_handle_t client, esp_mqtt_event_id_t event,
                                          esp_event_handler_t event_handler, void *event_handler_arg)
 {
@@ -2757,13 +3232,8 @@ esp_err_t esp_mqtt_client_register_event(esp_mqtt_client_handle_t client, esp_mq
         return ESP_ERR_INVALID_ARG;
     }
 
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
     return esp_event_handler_register_with(client->config->event_loop_handle, MQTT_EVENTS, event, event_handler,
                                            event_handler_arg);
-#else
-    ESP_LOGE(TAG, "Registering event handler while event loop not available in IDF version %s", IDF_VER);
-    return ESP_FAIL;
-#endif
 }
 
 esp_err_t esp_mqtt_client_unregister_event(esp_mqtt_client_handle_t client, esp_mqtt_event_id_t event,
@@ -2774,12 +3244,7 @@ esp_err_t esp_mqtt_client_unregister_event(esp_mqtt_client_handle_t client, esp_
         return ESP_ERR_INVALID_ARG;
     }
 
-#ifdef MQTT_SUPPORTED_FEATURE_EVENT_LOOP
     return esp_event_handler_unregister_with(client->config->event_loop_handle, MQTT_EVENTS, event, event_handler);
-#else
-    ESP_LOGE(TAG, "Unregistering event handler while event loop not available in IDF version %s", IDF_VER);
-    return ESP_FAIL;
-#endif
 }
 
 static void esp_mqtt_client_dispatch_transport_error(esp_mqtt_client_handle_t client)
@@ -2791,18 +3256,14 @@ static void esp_mqtt_client_dispatch_transport_error(esp_mqtt_client_handle_t cl
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     client->event.error_handle->disconnect_return_code = 0;
-    client->event.reason_code = 0;
 #pragma GCC diagnostic pop
+    client->event.reason_code = 0;
 #endif
-#ifdef MQTT_SUPPORTED_FEATURE_TRANSPORT_ERR_REPORTING
     client->event.error_handle->esp_tls_last_esp_err = esp_tls_get_and_clear_last_error(esp_transport_get_error_handle(
-                                                                                            client->transport),
+                                                                                            client->transport.handle),
                                                                                         &client->event.error_handle->esp_tls_stack_err,
                                                                                         &client->event.error_handle->esp_tls_cert_verify_flags);
-#ifdef MQTT_SUPPORTED_FEATURE_TRANSPORT_SOCK_ERRNO_REPORTING
-    client->event.error_handle->esp_transport_sock_errno = esp_transport_get_errno(client->transport);
-#endif
-#endif
+    client->event.error_handle->esp_transport_sock_errno = esp_transport_get_errno(client->transport.handle);
     esp_mqtt_dispatch_event_with_msgid(client);
 }
 
@@ -2815,13 +3276,13 @@ int esp_mqtt_client_get_outbox_size(esp_mqtt_client_handle_t client)
         return 0;
     }
 
-    MQTT_API_LOCK(client);
+    MQTT_OUTBOX_LOCK(client);
 
     if (client->outbox) {
         outbox_size = outbox_get_size(client->outbox);
     }
 
-    MQTT_API_UNLOCK(client);
+    MQTT_OUTBOX_UNLOCK(client);
     return outbox_size;
 }
 
@@ -2841,7 +3302,7 @@ esp_transport_handle_t esp_mqtt_client_get_transport(esp_mqtt_client_handle_t cl
         return client->config->transport;
     }
 
-    return esp_transport_list_get_transport(client->transport_list, transport_scheme);
+    return esp_transport_list_get_transport(client->transport.list, transport_scheme);
 }
 
 esp_mqtt_client_connection_state_t esp_mqtt_client_get_state(esp_mqtt_client_handle_t client)
@@ -2851,31 +3312,29 @@ esp_mqtt_client_connection_state_t esp_mqtt_client_get_state(esp_mqtt_client_han
         return MQTT_CLIENT_STATE_NOT_INITIALIZED;
     }
 
-    if (client->task_handle == NULL) {
-        return MQTT_CLIENT_STATE_NOT_STARTED;
-    }
+    esp_mqtt_client_connection_state_t ret = MQTT_CLIENT_STATE_DISCONNECTED;
 
-    MQTT_API_LOCK(client);
-    esp_mqtt_client_connection_state_t ret = MQTT_CLIENT_STATE_NOT_INITIALIZED;
-
-    switch (client->state) {
-    case MQTT_STATE_INIT:
+    if (!atomic_load(&client->task_running)) {
         ret = MQTT_CLIENT_STATE_NOT_STARTED;
-        break;
+    } else {
+        switch (atomic_load(&client->state)) {
+        case MQTT_STATE_INIT:
+            ret = MQTT_CLIENT_STATE_CONNECTING;
+            break;
 
-    case MQTT_STATE_CONNECTED:
-        ret = MQTT_CLIENT_STATE_CONNECTED;
-        break;
+        case MQTT_STATE_CONNECTED:
+            ret = MQTT_CLIENT_STATE_CONNECTED;
+            break;
 
-    case MQTT_STATE_WAIT_RECONNECT:
-        ret = MQTT_CLIENT_STATE_WAITING_RECONNECT;
-        break;
+        case MQTT_STATE_WAIT_RECONNECT:
+            ret = MQTT_CLIENT_STATE_WAITING_RECONNECT;
+            break;
 
-    case MQTT_STATE_DISCONNECTED:
-        ret = MQTT_CLIENT_STATE_DISCONNECTED;
-        break;
+        case MQTT_STATE_DISCONNECTED:
+            ret = MQTT_CLIENT_STATE_DISCONNECTED;
+            break;
+        }
     }
 
-    MQTT_API_UNLOCK(client);
     return ret;
 }

@@ -4,14 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "esp_err.h"
+#include "mqtt_config.h"
+#include "mqtt_client.h"
 #include "mqtt_client_priv.h"
+#include "mqtt5_client.h"
+#include "mqtt5_msg.h"
 #include "esp_log.h"
+#include <stdlib.h>
 #include <string.h>
+#include <sys/queue.h>
 
 static const char *TAG = "mqtt5_client";
 
 // Receive Maximum is optional in CONNACK; when absent the limit is 65535
 #define MQTT5_DEFAULT_RECEIVE_MAXIMUM 65535
+
+typedef struct mqtt5_topic_alias {
+    char *topic;
+    uint16_t topic_len;
+    uint16_t topic_alias;
+    STAILQ_ENTRY(mqtt5_topic_alias) next;
+} mqtt5_topic_alias_t;
+STAILQ_HEAD(mqtt5_topic_alias_list_t, mqtt5_topic_alias);
 
 static void esp_mqtt5_print_error_code(esp_mqtt5_client_handle_t client, int code);
 static esp_err_t esp_mqtt5_client_update_topic_alias(mqtt5_topic_alias_handle_t topic_alias_handle,
@@ -21,6 +36,32 @@ static char *esp_mqtt5_client_get_topic_alias(mqtt5_topic_alias_handle_t topic_a
 static void esp_mqtt5_client_delete_topic_alias(mqtt5_topic_alias_handle_t topic_alias_handle);
 static esp_err_t esp_mqtt5_user_property_copy(mqtt5_user_property_handle_t user_property_new,
                                               const mqtt5_user_property_handle_t user_property_old);
+
+esp_err_t esp_mqtt5_staged_property_set(mqtt5_staged_property_t *slot, const void *property)
+{
+    TaskHandle_t current_task = xTaskGetCurrentTaskHandle();
+
+    if (slot->property && slot->owner != current_task) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    slot->property = property;
+    slot->owner = current_task;
+    return ESP_OK;
+}
+
+const void *esp_mqtt5_staged_property_get(const mqtt5_staged_property_t *slot)
+{
+    return slot->owner == xTaskGetCurrentTaskHandle() ? slot->property : NULL;
+}
+
+void esp_mqtt5_staged_property_clear(mqtt5_staged_property_t *slot)
+{
+    if (slot->owner == xTaskGetCurrentTaskHandle()) {
+        slot->property = NULL;
+        slot->owner = NULL;
+    }
+}
 
 void esp_mqtt5_increment_packet_counter(esp_mqtt5_client_handle_t client)
 {
@@ -39,11 +80,11 @@ void esp_mqtt5_decrement_packet_counter(esp_mqtt5_client_handle_t client)
 void esp_mqtt5_parse_pubcomp(esp_mqtt5_client_handle_t client)
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        ESP_LOGD(TAG, "MQTT_MSG_TYPE_PUBCOMP return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                           client->mqtt_state.in_buffer_read_len));
-        size_t msg_data_len = client->mqtt_state.in_buffer_read_len;
-        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
-        client->event.data = mqtt5_get_pubcomp_data(client->mqtt_state.in_buffer, &msg_data_len,
+        ESP_LOGD(TAG, "MQTT_MSG_TYPE_PUBCOMP return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                           client->mqtt_state.inbound_message.read_len));
+        size_t msg_data_len = client->mqtt_state.inbound_message.read_len;
+        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len);
+        client->event.data = mqtt5_get_pubcomp_data(client->mqtt_state.inbound_message.data, &msg_data_len,
                                                     &client->event.property->user_property);
         client->event.data_len = msg_data_len;
         client->event.total_data_len = msg_data_len;
@@ -54,11 +95,11 @@ void esp_mqtt5_parse_pubcomp(esp_mqtt5_client_handle_t client)
 void esp_mqtt5_parse_puback(esp_mqtt5_client_handle_t client)
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        ESP_LOGD(TAG, "MQTT_MSG_TYPE_PUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                          client->mqtt_state.in_buffer_read_len));
-        size_t msg_data_len = client->mqtt_state.in_buffer_read_len;
-        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
-        client->event.data = mqtt5_get_puback_data(client->mqtt_state.in_buffer, &msg_data_len,
+        ESP_LOGD(TAG, "MQTT_MSG_TYPE_PUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                          client->mqtt_state.inbound_message.read_len));
+        size_t msg_data_len = client->mqtt_state.inbound_message.read_len;
+        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len);
+        client->event.data = mqtt5_get_puback_data(client->mqtt_state.inbound_message.data, &msg_data_len,
                                                    &client->event.property->user_property);
         client->event.data_len = msg_data_len;
         client->event.total_data_len = msg_data_len;
@@ -69,11 +110,11 @@ void esp_mqtt5_parse_puback(esp_mqtt5_client_handle_t client)
 void esp_mqtt5_parse_unsuback(esp_mqtt5_client_handle_t client)
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        ESP_LOGD(TAG, "MQTT_MSG_TYPE_UNSUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                            client->mqtt_state.in_buffer_read_len));
-        size_t msg_data_len = client->mqtt_state.in_buffer_read_len;
-        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
-        client->event.data = mqtt5_get_unsuback_data(client->mqtt_state.in_buffer, &msg_data_len,
+        ESP_LOGD(TAG, "MQTT_MSG_TYPE_UNSUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                            client->mqtt_state.inbound_message.read_len));
+        size_t msg_data_len = client->mqtt_state.inbound_message.read_len;
+        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len);
+        client->event.data = mqtt5_get_unsuback_data(client->mqtt_state.inbound_message.data, &msg_data_len,
                                                      &client->event.property->user_property);
         client->event.data_len = msg_data_len;
         client->event.total_data_len = msg_data_len;
@@ -84,30 +125,34 @@ void esp_mqtt5_parse_unsuback(esp_mqtt5_client_handle_t client)
 void esp_mqtt5_parse_suback(esp_mqtt5_client_handle_t client)
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        ESP_LOGD(TAG, "MQTT_MSG_TYPE_SUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer,
-                                                                                          client->mqtt_state.in_buffer_read_len));
-        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
+        ESP_LOGD(TAG, "MQTT_MSG_TYPE_SUBACK return code is %d", mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data,
+                                                                                          client->mqtt_state.inbound_message.read_len));
+        client->event.reason_code = mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len);
     }
 }
 
 void esp_mqtt5_parse_disconnect(esp_mqtt5_client_handle_t client, int *disconnect_rsp_code)
 {
     if (client->mqtt_state.connection.information.protocol_ver == MQTT_PROTOCOL_V_5) {
-        *disconnect_rsp_code = mqtt5_msg_get_reason_code(client->mqtt_state.in_buffer, client->mqtt_state.in_buffer_read_len);
+        *disconnect_rsp_code = mqtt5_msg_get_reason_code(client->mqtt_state.inbound_message.data, client->mqtt_state.inbound_message.read_len);
         ESP_LOGD(TAG, "MQTT_MSG_TYPE_DISCONNECT return code is %d", *disconnect_rsp_code);
     }
 }
 
 esp_err_t esp_mqtt5_parse_connack(esp_mqtt5_client_handle_t client, int *connect_rsp_code)
 {
-    size_t len = client->mqtt_state.in_buffer_read_len;
-    client->mqtt_state.in_buffer_read_len = 0;
+    size_t len = client->mqtt_state.inbound_message.read_len;
+    client->mqtt_state.inbound_message.read_len = 0;
     uint8_t ack_flag = 0;
+    MQTT5_STATE_LOCK(client);
     client->mqtt5_config->server_resp_property_info.receive_maximum = MQTT5_DEFAULT_RECEIVE_MAXIMUM;
+    free(client->mqtt5_config->server_resp_property_info.response_info);
+    client->mqtt5_config->server_resp_property_info.response_info = NULL;
 
-    if (mqtt5_msg_parse_connack_property(client->mqtt_state.in_buffer, len, &client->mqtt_state.
+    if (mqtt5_msg_parse_connack_property(client->mqtt_state.inbound_message.data, len, &client->mqtt_state.
                                          connection.information, &client->mqtt5_config->connect_property_info, &client->mqtt5_config->server_resp_property_info,
                                          connect_rsp_code, &ack_flag, &client->event.property->user_property) != ESP_OK) {
+        MQTT5_STATE_UNLOCK(client);
         ESP_LOGE(TAG, "Failed to parse CONNACK packet");
         return ESP_FAIL;
     }
@@ -127,9 +172,11 @@ esp_err_t esp_mqtt5_parse_connack(esp_mqtt5_client_handle_t client, int *connect
         dst->shared_subscribe_available = src->shared_subscribe_available;
         dst->response_info = src->response_info;
         dst->response_info_len = src->response_info ? strlen(src->response_info) : 0;
+        MQTT5_STATE_UNLOCK(client);
         return ESP_OK;
     }
 
+    MQTT5_STATE_UNLOCK(client);
     esp_mqtt5_print_error_code(client, *connect_rsp_code);
     return ESP_FAIL;
 }
@@ -480,24 +527,7 @@ static esp_err_t esp_mqtt5_user_property_copy(mqtt5_user_property_handle_t user_
         return ESP_FAIL;
     }
 
-    mqtt5_user_property_item_t old_item, new_item;
-    STAILQ_FOREACH(old_item, user_property_old, next) {
-        new_item = calloc(1, sizeof(mqtt5_user_property_t));
-        ESP_MEM_CHECK(TAG, new_item, return ESP_FAIL);
-        new_item->key = strdup(old_item->key);
-        ESP_MEM_CHECK(TAG, new_item->key, {
-            free(new_item);
-            return ESP_FAIL;
-        });
-        new_item->value = strdup(old_item->value);
-        ESP_MEM_CHECK(TAG, new_item->value, {
-            free(new_item->key);
-            free(new_item);
-            return ESP_FAIL;
-        });
-        STAILQ_INSERT_TAIL(user_property_new, new_item, next);
-    }
-    return ESP_OK;
+    return mqtt5_msg_copy_user_property(user_property_new, user_property_old);
 }
 
 esp_err_t esp_mqtt5_client_set_publish_property(esp_mqtt5_client_handle_t client,
@@ -508,26 +538,30 @@ esp_err_t esp_mqtt5_client_set_publish_property(esp_mqtt5_client_handle_t client
         return ESP_ERR_INVALID_ARG;
     }
 
-    MQTT_API_LOCK(client);
+    if (!property) {
+        ESP_LOGE(TAG, "Property is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
 
     /* Check protocol version */
     if (client->mqtt_state.connection.information.protocol_ver != MQTT_PROTOCOL_V_5) {
         ESP_LOGE(TAG, "MQTT protocol version is not v5");
-        MQTT_API_UNLOCK(client);
         return ESP_FAIL;
     }
+
+    MQTT5_STATE_LOCK(client);
 
     /* Check topic alias less than server maximum topic alias */
     if (property->topic_alias > client->mqtt5_config->server_resp_property_info.topic_alias_maximum) {
         ESP_LOGE(TAG, "Topic alias %d is bigger than server support %d", property->topic_alias,
                  client->mqtt5_config->server_resp_property_info.topic_alias_maximum);
-        MQTT_API_UNLOCK(client);
+        MQTT5_STATE_UNLOCK(client);
         return ESP_FAIL;
     }
 
-    client->mqtt5_config->publish_property_info = property;
-    MQTT_API_UNLOCK(client);
-    return ESP_OK;
+    esp_err_t ret = esp_mqtt5_staged_property_set(&client->mqtt5_config->publish_property, property);
+    MQTT5_STATE_UNLOCK(client);
+    return ret;
 }
 
 esp_err_t esp_mqtt5_client_set_subscribe_property(esp_mqtt5_client_handle_t client,
@@ -535,6 +569,11 @@ esp_err_t esp_mqtt5_client_set_subscribe_property(esp_mqtt5_client_handle_t clie
 {
     if (!client) {
         ESP_LOGE(TAG, "Client was not initialized");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!property) {
+        ESP_LOGE(TAG, "Property is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -573,9 +612,9 @@ esp_err_t esp_mqtt5_client_set_subscribe_property(esp_mqtt5_client_handle_t clie
         }
     }
 
-    client->mqtt5_config->subscribe_property_info = property;
+    esp_err_t ret = esp_mqtt5_staged_property_set(&client->mqtt5_config->subscribe_property, property);
     MQTT_API_UNLOCK(client);
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t esp_mqtt5_client_set_unsubscribe_property(esp_mqtt5_client_handle_t client,
@@ -583,6 +622,11 @@ esp_err_t esp_mqtt5_client_set_unsubscribe_property(esp_mqtt5_client_handle_t cl
 {
     if (!client) {
         ESP_LOGE(TAG, "Client was not initialized");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!property) {
+        ESP_LOGE(TAG, "Property is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -609,9 +653,9 @@ esp_err_t esp_mqtt5_client_set_unsubscribe_property(esp_mqtt5_client_handle_t cl
         }
     }
 
-    client->mqtt5_config->unsubscribe_property_info = property;
+    esp_err_t ret = esp_mqtt5_staged_property_set(&client->mqtt5_config->unsubscribe_property, property);
     MQTT_API_UNLOCK(client);
-    return ESP_OK;
+    return ret;
 }
 
 esp_err_t esp_mqtt5_client_set_disconnect_property(esp_mqtt5_client_handle_t client,
@@ -619,6 +663,11 @@ esp_err_t esp_mqtt5_client_set_disconnect_property(esp_mqtt5_client_handle_t cli
 {
     if (!client) {
         ESP_LOGE(TAG, "Client was not initialized");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!property) {
+        ESP_LOGE(TAG, "Property is NULL");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -642,12 +691,11 @@ esp_err_t esp_mqtt5_client_set_disconnect_property(esp_mqtt5_client_handle_t cli
 
         if (property->user_property) {
             esp_mqtt5_client_delete_user_property(client->mqtt5_config->disconnect_property_info.user_property);
-            client->mqtt5_config->disconnect_property_info.user_property = calloc(1, sizeof(struct mqtt5_user_property_list_t));
+            client->mqtt5_config->disconnect_property_info.user_property = mqtt5_msg_create_user_property_list();
             ESP_MEM_CHECK(TAG, client->mqtt5_config->disconnect_property_info.user_property, {
                 MQTT_API_UNLOCK(client);
                 return ESP_ERR_NO_MEM;
             });
-            STAILQ_INIT(client->mqtt5_config->disconnect_property_info.user_property);
 
             if (esp_mqtt5_user_property_copy(client->mqtt5_config->disconnect_property_info.user_property,
                                              property->user_property) != ESP_OK) {
@@ -672,6 +720,11 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
         return ESP_ERR_INVALID_ARG;
     }
 
+    if (!connect_property) {
+        ESP_LOGE(TAG, "Property is NULL");
+        return ESP_ERR_INVALID_ARG;
+    }
+
     MQTT_API_LOCK(client);
 
     /* Check protocol version */
@@ -689,7 +742,7 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
         if (connect_property->maximum_packet_size) {
             client->mqtt5_config->connect_property_info.maximum_packet_size = connect_property->maximum_packet_size;
         } else {
-            client->mqtt5_config->connect_property_info.maximum_packet_size = client->mqtt_state.in_buffer_length;
+            client->mqtt5_config->connect_property_info.maximum_packet_size = client->mqtt_state.inbound_message.buffer_length;
         }
 
         if (connect_property->receive_maximum) {
@@ -716,9 +769,8 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
 
         if (connect_property->user_property) {
             esp_mqtt5_client_delete_user_property(client->mqtt5_config->connect_property_info.user_property);
-            client->mqtt5_config->connect_property_info.user_property = calloc(1, sizeof(struct mqtt5_user_property_list_t));
+            client->mqtt5_config->connect_property_info.user_property = mqtt5_msg_create_user_property_list();
             ESP_MEM_CHECK(TAG, client->mqtt5_config->connect_property_info.user_property, goto _mqtt_set_config_failed);
-            STAILQ_INIT(client->mqtt5_config->connect_property_info.user_property);
 
             if (esp_mqtt5_user_property_copy(client->mqtt5_config->connect_property_info.user_property,
                                              connect_property->user_property) != ESP_OK) {
@@ -746,8 +798,17 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
 
         if (connect_property->correlation_data && connect_property->correlation_data_len) {
             free(client->mqtt5_config->will_property_info.correlation_data);
+            /* False positive: the analyzer cannot trace that on the _mqtt_set_config_failed path
+             * esp_mqtt_destroy_config() calls esp_mqtt5_client_destory(), which frees this allocation.
+             * The cleanup crosses a translation-unit boundary that analyzer does not follow. */
+#pragma GCC diagnostic push
+#ifdef __clang__
+#pragma GCC diagnostic ignored "-Wunknown-warning-option"
+#endif
+#pragma GCC diagnostic ignored "-Wanalyzer-malloc-leak"
             client->mqtt5_config->will_property_info.correlation_data = malloc(connect_property->correlation_data_len);
             ESP_MEM_CHECK(TAG, client->mqtt5_config->will_property_info.correlation_data, goto _mqtt_set_config_failed);
+#pragma GCC diagnostic pop
             memcpy(client->mqtt5_config->will_property_info.correlation_data, connect_property->correlation_data,
                    connect_property->correlation_data_len);
             client->mqtt5_config->will_property_info.correlation_data_len = connect_property->correlation_data_len;
@@ -755,9 +816,8 @@ esp_err_t esp_mqtt5_client_set_connect_property(esp_mqtt5_client_handle_t client
 
         if (connect_property->will_user_property) {
             esp_mqtt5_client_delete_user_property(client->mqtt5_config->will_property_info.user_property);
-            client->mqtt5_config->will_property_info.user_property = calloc(1, sizeof(struct mqtt5_user_property_list_t));
+            client->mqtt5_config->will_property_info.user_property = mqtt5_msg_create_user_property_list();
             ESP_MEM_CHECK(TAG, client->mqtt5_config->will_property_info.user_property, goto _mqtt_set_config_failed);
-            STAILQ_INIT(client->mqtt5_config->will_property_info.user_property);
 
             if (esp_mqtt5_user_property_copy(client->mqtt5_config->will_property_info.user_property,
                                              connect_property->will_user_property) != ESP_OK) {
@@ -775,7 +835,7 @@ _mqtt_set_config_failed:
     return ESP_ERR_NO_MEM;
 }
 
-esp_err_t esp_mqtt5_client_set_user_property(mqtt5_user_property_handle_t *user_property,
+esp_err_t esp_mqtt5_client_set_user_property(mqtt5_user_property_handle_t *user_property_list,
                                              esp_mqtt5_user_property_item_t item[], uint8_t item_num)
 {
     if (!item_num || !item) {
@@ -783,121 +843,46 @@ esp_err_t esp_mqtt5_client_set_user_property(mqtt5_user_property_handle_t *user_
         return ESP_FAIL;
     }
 
-    if (!*user_property) {
-        *user_property = calloc(1, sizeof(struct mqtt5_user_property_list_t));
-        ESP_MEM_CHECK(TAG, *user_property, return ESP_ERR_NO_MEM);
-        STAILQ_INIT(*user_property);
-    }
-
     for (int i = 0; i < item_num; i ++) {
         if (item[i].key && item[i].value) {
-            mqtt5_user_property_item_t user_property_item = calloc(1, sizeof(mqtt5_user_property_t));
-            ESP_MEM_CHECK(TAG, user_property_item, goto err);
             size_t key_len = strlen(item[i].key);
             size_t value_len = strlen(item[i].value);
-            user_property_item->key = calloc(1, key_len + 1);
-            ESP_MEM_CHECK(TAG, user_property_item->key, {
-                free(user_property_item);
-                goto err;
-            });
-            memcpy(user_property_item->key, item[i].key, key_len);
-            user_property_item->key[key_len] = '\0';
-            user_property_item->value = calloc(1, value_len + 1);
-            ESP_MEM_CHECK(TAG, user_property_item->value, {
-                free(user_property_item->key);
-                free(user_property_item);
-                goto err;
-            });
-            memcpy(user_property_item->value, item[i].value, value_len);
-            user_property_item->value[value_len] = '\0';
-            STAILQ_INSERT_TAIL(*user_property, user_property_item, next);
+            esp_err_t ret = mqtt5_msg_set_user_property(user_property_list, item[i].key, key_len, item[i].value,
+                                                        value_len);
+
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to set user property");
+                esp_mqtt5_client_delete_user_property(*user_property_list);
+                *user_property_list = NULL;
+                return ret;
+            }
         }
     }
 
     return ESP_OK;
-err:
-    esp_mqtt5_client_delete_user_property(*user_property);
-    *user_property = NULL;
-    return ESP_ERR_NO_MEM;
 }
 
 esp_err_t esp_mqtt5_client_get_user_property(mqtt5_user_property_handle_t user_property,
                                              esp_mqtt5_user_property_item_t *item, uint8_t *item_num)
 {
-    int i = 0, j = 0;
-
-    if (user_property && item && *item_num) {
-        mqtt5_user_property_item_t user_property_item;
-        uint8_t num = *item_num;
-        STAILQ_FOREACH(user_property_item, user_property, next) {
-            if (i < num) {
-                size_t item_key_len = strlen(user_property_item->key);
-                size_t item_value_len = strlen(user_property_item->value);
-                char *key = calloc(1, item_key_len + 1);
-                ESP_MEM_CHECK(TAG, key, goto err);
-                memcpy(key, user_property_item->key, item_key_len);
-                key[item_key_len] = '\0';
-                char *value = calloc(1, item_value_len + 1);
-                ESP_MEM_CHECK(TAG, value, {
-                    free(key);
-                    goto err;
-                });
-                memcpy(value, user_property_item->value, item_value_len);
-                value[item_value_len] = '\0';
-                item[i].key = key;
-                item[i].value = value;
-                i ++;
-            } else {
-                break;
-            }
-        }
-        *item_num = i;
-        return ESP_OK;
-    } else {
+    if (!user_property || !item || !item_num || !*item_num) {
         ESP_LOGE(TAG, "Input value is NULL or item_num is 0");
         return ESP_FAIL;
     }
 
-err:
-
-    for (j = 0; j < i; j ++) {
-        if (item[j].key) {
-            free((char *)item[j].key);
-        }
-
-        if (item[j].value) {
-            free((char *)item[j].value);
-        }
-    }
-
-    return ESP_ERR_NO_MEM;
+    return mqtt5_msg_get_user_property(user_property, item, item_num);
 }
 
 uint8_t esp_mqtt5_client_get_user_property_count(mqtt5_user_property_handle_t user_property)
 {
-    uint8_t count = 0;
-
-    if (user_property) {
-        mqtt5_user_property_item_t item;
-        STAILQ_FOREACH(item, user_property, next) {
-            count ++;
-        }
+    if (!user_property) {
+        return 0;
     }
 
-    return count;
+    return mqtt5_msg_get_user_property_count(user_property);
 }
 
-void esp_mqtt5_client_delete_user_property(mqtt5_user_property_handle_t user_property)
+void esp_mqtt5_client_delete_user_property(mqtt5_user_property_handle_t user_property_list)
 {
-    if (user_property) {
-        mqtt5_user_property_item_t item, tmp;
-        STAILQ_FOREACH_SAFE(item, user_property, next, tmp) {
-            STAILQ_REMOVE(user_property, item, mqtt5_user_property, next);
-            free(item->key);
-            free(item->value);
-            free(item);
-        }
-    }
-
-    free(user_property);
+    mqtt5_msg_delete_user_property(user_property_list);
 }

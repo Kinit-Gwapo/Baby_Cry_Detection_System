@@ -25,7 +25,7 @@ documentation: https://rainmaker.espressif.com/
 issues: https://github.com/espressif/esp-rainmaker/issues
 repository: git://github.com/espressif/esp-rainmaker.git
 repository_info:
-  commit_sha: 4e66bc060e82e750407833e50cba32c9ecccd911
+  commit_sha: 3b306ee254c5cd865ec70309af3e31ae5486fe76
   path: components/esp_rainmaker
 url: https://github.com/espressif/esp-rainmaker/tree/master/components/esp_rainmaker
-version: 2.3.0
+version: 2.3.1

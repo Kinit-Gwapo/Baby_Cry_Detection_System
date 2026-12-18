@@ -5,7 +5,7 @@ dependencies:
     version: '*'
   espressif/rmaker_cmd_resp:
     require: public
-    version: ^1.0.0
+    version: ^1.0.1
   espressif/rmaker_common_events:
     require: public
     version: ^1.2.0
@@ -26,9 +26,11 @@ description: ESP RainMaker firmware agent Common component
 files:
   exclude:
   - components/rmaker_aws_sign/**/*
+  include:
+  - idf_component.yml
 repository: git://github.com/espressif/esp-rainmaker-common.git
 repository_info:
-  commit_sha: 37d9cb9db80bccf76b09b6cf80413a390d17b7b4
+  commit_sha: 3cc8787c7c7e6df400ef670e19ccc11f3d225486
   path: .
 url: https://github.com/espressif/esp-rainmaker-common
-version: 1.13.0
+version: 1.13.1

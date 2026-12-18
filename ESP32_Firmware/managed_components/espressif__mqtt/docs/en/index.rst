@@ -220,7 +220,11 @@ Publish vs. enqueue
   QoS0 publish fails when disconnected; QoS1/2 are stored in the outbox until ACK.
 - :c:func:`esp_mqtt_client_enqueue` puts the message into the outbox first and
   lets the MQTT task send it when possible. With ``store=true`` even QoS0 can be
-  queued locally (useful across brief disconnects).
+  queued locally (useful across brief disconnects). Enqueue performs no network
+  I/O and does not wait for the client API lock, so it is not delayed by the MQTT
+  task's network operations or event handlers. It only takes short internal
+  outbox and MQTT 5 property locks. Do not destroy the client or change its
+  protocol version concurrently with enqueue.
 
 
 Change Settings in Project Configuration Menu
@@ -308,6 +312,20 @@ This function is used only for forcing the reconnect request, if you have an act
 
 To disconnect from the broker use `esp_mqtt_client_disconnect`. It will perform a clean disconnect and if MQTT 5 is used and the client is configured to will send a disconnect message.
 
+Querying client state
+---------------------
+
+Use :cpp:func:`esp_mqtt_client_get_state` to read the current lifecycle of a client handle. Typical values:
+
+* ``MQTT_CLIENT_STATE_NOT_INITIALIZED`` — the handle is ``NULL``.
+* ``MQTT_CLIENT_STATE_NOT_STARTED`` — the client is initialized, but its task is not running (never started, or already stopped).
+* ``MQTT_CLIENT_STATE_CONNECTING`` — the task is running and a connection attempt is in progress.
+* ``MQTT_CLIENT_STATE_CONNECTED`` — the client is connected to the broker.
+* ``MQTT_CLIENT_STATE_WAITING_RECONNECT`` — the client is waiting for the reconnect timeout (or a call to :cpp:func:`esp_mqtt_client_reconnect`).
+* ``MQTT_CLIENT_STATE_DISCONNECTED`` — the task is still running, but the client is not connected (for example while ``stop`` is completing).
+
+This query is independent of event handlers: applications that reconfigure the broker URI or run a watchdog can ask whether the client is stopped, connecting, connected, or waiting to reconnect without mirroring every event.
+
 Events
 ------
 The following events may be posted by the MQTT client:
@@ -320,6 +338,7 @@ The following events may be posted by the MQTT client:
 * ``MQTT_EVENT_PUBLISHED``: The broker has acknowledged the client's publish message. This is only posted for QoS level 1 and 2, as level 0 does not use acknowledgements. The event data contains the message ID of the publish message.
 * ``MQTT_EVENT_DATA``: The client has received a publish message. The event data contains: message ID, name of the topic it was published to, received data and its length. For data that exceeds the internal buffer, multiple ``MQTT_EVENT_DATA`` events are posted and :cpp:member:`current_data_offset <esp_mqtt_event_t::current_data_offset>` and :cpp:member:`total_data_len <esp_mqtt_event_t::total_data_len>` from event data updated to keep track of the fragmented message.
 * ``MQTT_EVENT_ERROR``: The client has encountered an error. The field :cpp:type:`error_handle <esp_mqtt_error_codes_t>` in the event data contains :cpp:type:`error_type <esp_mqtt_error_type_t>` that can be used to identify the error. The type of error determines which parts of the :cpp:type:`error_handle <esp_mqtt_error_codes_t>` struct is filled.
+* ``MQTT_EVENT_KEEPALIVE``: The client sent a keepalive ``PINGREQ`` or received a ``PINGRESP``. :cpp:member:`data <esp_mqtt_event_t::data>` points to one byte of type :cpp:type:`esp_mqtt_keepalive_kind_t` (``MQTT_KEEPALIVE_PINGREQ`` or ``MQTT_KEEPALIVE_PINGRESP``) and :cpp:member:`data_len <esp_mqtt_event_t::data_len>` is 1. Keepalive timeout and failure to send ``PINGREQ`` still produce ``MQTT_EVENT_DISCONNECTED`` (and ``MQTT_EVENT_ERROR`` when a transport write fails); they do not post this event.
 
 Relation between errors and disconnections in MQTT client
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
