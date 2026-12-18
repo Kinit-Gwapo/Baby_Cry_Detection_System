@@ -5,4 +5,4 @@
 .vscode/ipch
 
 # ESP-IDF Component Manager
-managed_components
+managed_components\
