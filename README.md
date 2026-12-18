@@ -10,7 +10,7 @@ The model is a clone of an existing Edge Impulse project. It was not retrained f
 ## Features
 - I²S audio capture from an INMP441 microphone
 - ESP-SR AFE preprocessing (type: VC, mode: low cost)
-- On-device classification with an Edge Impulse model built into the firmware (label 0 = crying)
+- On-device classification with an Edge Impulse model built into the firmware (label 0 = crying), using the model-defined confidence threshold of 0.6.
 - Classification once per second on a 16000-sample window
 - RainMaker read-only "Baby crying" toggle and a "crying" alert
 - Pairing with a QR code and Bluetooth LE, with MAC-based proof of possession
@@ -24,8 +24,18 @@ The main focus of this project is machine learning.
 - Prepare microphone audio for the model (ESP-SR AFE and a rolling 1-second window).
 
 ## System Architecture
-```
-INMP441 -> I²S -> driver task -> queue -> feedTask -> ESP-SR AFE -> detectTask -> shared buffer -> actionTask -> Edge Impulse -> RainMaker
+```mermaid
+flowchart TD
+    mic["INMP441 microphone"] -->|I²S| driver["Driver task"]
+    driver --> queue["Queue: 512-sample blocks"]
+    queue --> feed["feedTask"]
+    feed --> afe["ESP-SR AFE"]
+    afe --> detect["detectTask"]
+    detect --> buffer["Shared feature buffer (mutex protected)"]
+    buffer --> action["actionTask: once per second"]
+    action --> model["Edge Impulse classification"]
+    model -->|Crying state changes| callback["AppAudio callback"]
+    callback --> rmaker["AppRmaker::update() → ESP RainMaker"]
 ```
 
 The `inmp441` driver reads the microphone in its own task and passes blocks of 512 samples to `feedTask` through a queue.
@@ -50,6 +60,11 @@ Startup order in `app_main`: memory print, driver init, RainMaker init, audio in
 | Classifier | Keras classification, quantized to int8, compiled with the EON Compiler |
 | Tensor arena size | 36851 |
 | Edge Impulse Studio version | 1.98.2 |
+| Confidence threshold | 0.6 (`EI_CLASSIFIER_THRESHOLD`) |
+| Performance calibration | Disabled |
+| Slices per model window | 4 |
+| Samples per slice | 4000 |
+| Inference method | Full-window classification (`run_classifier()`) |
 
 **Model results (from the original project)**
 | Item | Value |
@@ -131,7 +146,7 @@ L/R is wired to GND, which selects the left channel on the INMP441. The driver r
 | `INMP441 Sensor` (driver) | Not pinned | 1 | 2048 | Continuous | Reads one block from I²S and sends it to the driver queue |
 | `feedTask` | 0 | 5 | 8192 | Continuous (waits for a block) | Takes a block from the driver queue, converts 32-bit samples to 16-bit, feeds the AFE |
 | `detectTask` | 1 | 5 | 4096 | Per AFE fetch | Fetches cleaned audio, skips invalid results, writes it to the ring buffer, copies it to the feature buffer once the buffer is full |
-| `actionTask` | 1 | 5 | 4096 | 1000 ms | Copies the features, runs the classifier, calls the callback on a state change. Exits if the model sample count is not 16000 or the model has fewer than 2 labels |
+| `actionTask` | 1 | 5 | 4096 | 1000 ms | Copies the features, runs the classifier, checks whether `crying` is the highest-scoring class and meets the 0.6 confidence threshold, then calls the callback when the crying state changes. Exits if the model sample count is not 16000 or the model has fewer than 2 labels. |
 
 ## Inter-Task Communication
 - `INMP441 Sensor` task to `feedTask`: a queue inside the `inmp441` driver. Each item is one block (512 samples, 2048 bytes). The queue holds 4 blocks (`INMP441_QUEUE_LENGTH`), about 128 ms of audio. `feedTask` waits until a block is available. The sensor task waits if the queue is full.
@@ -155,21 +170,24 @@ ESP32_Smart-Baby-Monitor/
     ├── partition.csv
     ├── dependencies.lock
     ├── include/
-    │   ├── AppAudio.hpp     # audio capture, AFE, classification
-    │   ├── AppDriver.hpp    # NVS and network start
-    │   ├── AppMem.hpp       # heap logging
-    │   └── AppRmaker.hpp    # RainMaker node, device, parameter
+    │   ├── AppAudio.hpp        # audio capture, AFE, classification
+    │   ├── AppDriver.hpp       # NVS and network start
+    │   ├── AppMem.hpp          # heap logging
+    │   └── AppRmaker.hpp       # RainMaker node, device, parameter
     ├── src/
     │   ├── main.cpp         # startup
     │   ├── CMakeLists.txt   # build rules
     │   └── idf_component.yml  # component dependencies
     ├── lib/
-    ├── test/                # empty
+    ├── test/
     ├── managed_components/  # downloaded by the build (includes inmp441)
     ├── .pio/                # PlatformIO build output
     ├── .vscode/
     └── .gitignore
 ```
+
+The separate testing branch contains `include/AppAudioUtils.hpp` and `test/test_audio/test_main.cpp`, which are used for native unit testing.
+
 `inmp441.hpp` is not part of this repository. It comes from the `thewesdev/inmp441` component, which `idf_component.yml` adds to `managed_components/` during the build.
 
 ## Getting Started
@@ -237,11 +255,85 @@ Settings are in `sdkconfig.defaults`:
 - Required components: `esp_hal_lcd`, `hardware_driver`, `sr_ringbuf`, `esp-sr`, `esp_codec_dev`, `esp-dsp`, `rmaker_app_network`.
 
 ## Unit Testing
-No tests yet. The `test/` folder is empty.
+
+Unit testing is implemented using the Unity testing framework through PlatformIO. The tests focus on the core audio-processing logic that can be tested independently from the ESP32-S3 hardware and ESP-IDF components.
+
+The audio-processing logic was extracted into `AppAudioUtils.hpp` in a separate testing branch to allow hardware-independent unit testing. The main branch retains the original firmware structure, including equivalent classification and confidence-threshold logic.
+
+The unit tests are located in:
+
+```text
+test/
+└── test_audio/
+    └── test_main.cpp
+```
+
+### Test Coverage
+
+The `test_audio` test suite contains 22 test cases covering the following functions:
+
+| Function | Purpose | Test Cases |
+|---|---|---:|
+| `convert_sample()` | Converts 32-bit microphone samples to 16-bit samples | 5 |
+| `buffer_ready()` | Determines whether the audio buffer contains enough samples | 2 |
+| `append_sample()` | Adds samples to the circular audio buffer and handles overwriting | 1 |
+| `copy_ordered_samples()` | Copies circular-buffer samples in chronological order | 1 |
+| `select_classification()` | Selects the classification result with the highest confidence value | 3 |
+| `is_crying()` | Determines whether crying is the highest-scoring class and meets the confidence threshold | 5 |
+| `update_crying_state()` | Updates the crying state and invokes the callback only when the state changes | 5 |
+| Total | | 22 |
+
+The tests include normal values, boundary values, circular-buffer overwriting and ordering, crying and noise classification, equal classification scores, confidence values above, at, and below the classifier threshold, crying-state transitions, repeated states, and an empty callback.
+
+### Native Testing
+
+The unit tests are currently executed using PlatformIO's native environment. This allows the hardware-independent processing logic to be compiled and tested directly on the development computer without requiring an ESP32-S3.
+
+The native testing environment is configured in `platformio.ini` as follows:
+
+```ini
+[env:native]
+platform = native
+test_framework = unity
+test_build_src = no
+build_flags = -std=c++17
+```
+
+The tests are executed using:
+
+```bash
+pio test -e native
+```
+
+### Test Results
+
+The native unit test execution completed successfully:
+
+```text
+Environment: native
+Test suite:  test_audio
+Status:      PASSED
+Test cases:  22
+Succeeded:   22
+Failed:      0
+Duration:    12.136 seconds
+```
+
+All 22 of 22 unit tests passed.
+
+### Test Scope
+
+Native unit testing is considered sufficient for the scope of this project because the core application logic is hardware-independent and can be tested directly on the development computer.
+
+Embedded unit testing on the actual ESP32-S3 is optional and may be performed for additional verification. Hardware-dependent components, such as the INMP441 microphone, ESP-SR AFE, FreeRTOS task execution, Edge Impulse model inference, and ESP RainMaker communication, are evaluated separately through functional verification.
+
+This approach avoids unnecessary duplication of tests while keeping the testing process simple and maintainable.
+
+Since unit testing is maintained in a separate branch, changes to the production audio-processing logic must also be reflected in the testing branch to keep the test results relevant to the production firmware.
 
 ## Static Code Analysis
 
-Static code analysis was performed using **Cppcheck** and **Clang-Tidy** through PlatformIO to identify potential programming errors and code-quality issues in the firmware without executing the program. External libraries and generated components were excluded so that the analysis focused on the project's own source code.
+Static code analysis was performed using Cppcheck and Clang-Tidy through PlatformIO to identify potential programming errors and code-quality issues in the firmware without executing the program. External libraries and generated components were excluded so that the analysis focused on the project's own source code.
 
 The analysis was executed using:
 
@@ -269,7 +361,7 @@ The reported issues were corrected as follows:
 
 ### Clang-Tidy
 
-The firmware was also analyzed using Clang-Tidy. One of the relevant findings was:
+The firmware was also analyzed using Clang-Tidy. An initial relevant finding was:
 
 ```text
 include\AppMem.hpp:10: [medium:warning] constructor does not initialize these fields: m_periodic_timer [cppcoreguidelines-pro-type-member-init,hicpp-member-init]
@@ -279,7 +371,29 @@ The issue was corrected as follows:
 
 - Uninitialized `AppMem::m_periodic_timer` — The private timer handle was initialized directly to `nullptr`, giving it a defined initial value before it is assigned a timer handle.
 
-After applying the fixes, the static code analysis was run again to verify the changes.
+Additional Clang-Tidy warnings were reviewed but did not require changes to the firmware. These included checks related to variable initialization, magic numbers, pointer arithmetic, ownership conventions, constant array indexing, and non-const global variables. These checks were suppressed because they did not match the implementation requirements or coding approach used by the project.
+
+The final static analysis configuration was:
+
+```ini
+check_tool = 
+  cppcheck
+  clangtidy
+
+check_flags =
+  cppcheck: --enable=all
+  cppcheck: --suppress=*:*edge-impulse-sdk/*
+  cppcheck: --suppress=*:*model-parameters/*
+  cppcheck: --suppress=*:*managed_components/*
+  cppcheck: --suppress=missingInclude
+  cppcheck: --suppress=missingIncludeSystem
+
+  clangtidy: --checks=-*,bugprone-*,clang-analyzer-*,performance-*,portability-*,cppcoreguidelines-*,-cppcoreguidelines-pro-type-member-init,-cppcoreguidelines-init-variables,-cppcoreguidelines-avoid-magic-numbers,-cppcoreguidelines-pro-bounds-pointer-arithmetic,-cppcoreguidelines-owning-memory,-cppcoreguidelines-pro-bounds-constant-array-index,-cppcoreguidelines-avoid-non-const-global-variables
+
+check_skip_packages = yes
+```
+
+The remaining enabled checks focus the analysis on potential bugs, compiler static-analysis findings, performance issues, portability issues, and applicable C++ Core Guidelines while excluding checks that were reviewed and considered unnecessary for this firmware.
 
 ## Functional Verification
 Test setup: clear baby-cry recordings from YouTube played near the device, run for about one hour. Distance was varied from directly at the microphone out to 360 cm (about 3.6 m). Further tests used background sounds and crowd noise, in different rooms.
@@ -295,6 +409,8 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Cry stops | Toggle turns off | Turned off |
 | Higher-pitched speech (head voice rather than chest voice) | No change | Occasional false detections, with both female and male speakers, lasting as long as the high pitch continued |
 
+**Note:** The functional verification results above were obtained before the model-defined confidence threshold of 0.6 was implemented. Although the threshold logic has been verified through native unit testing, functional verification has not yet been repeated on the ESP32-S3 with the updated firmware. Therefore, the effect of the threshold on actual crying detection and false detections has not yet been established.
+
 ## Engineering Decisions
 | Decision | Reason |
 |---|---|
@@ -303,7 +419,7 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 | Callback between `AppAudio` and `AppRmaker` | Each class does one job: `AppAudio` handles audio and classification, and `AppRmaker` handles RainMaker. The callback connects them, so the audio code does not depend on RainMaker. This keeps the code modular and readable. |
 | Report only when the state changes | Avoids repeated updates and alerts to RainMaker. The serial monitor also only shows output when the state changes. |
 | Classify once per second | Reads the incoming audio in a predictable size and keeps the buffer from filling up. One second matches the model's 1-second input window (16000 samples at 16 kHz). |
-| Any label other than label 0 counts as not crying | The model has only two labels: `crying` and `noise`. |
+| Crying requires label 0 with confidence at or above `EI_CLASSIFIER_THRESHOLD` | The model has two labels, `crying` and `noise`. A crying result is accepted only when `crying` has the highest classification score and its confidence is at least 0.6. |
 | Audio tasks start only if audio init succeeds | Keeps the firmware from crashing or running into other problems. |
 | Reused an existing Edge Impulse model instead of training one | The goal was to run ML on an ESP32-S3 without having to train a model first. The model can be trained further. |
 | Edge Impulse model compiled into the firmware | Avoids the delay of loading a model from an external or online source. Classification needs no internet. It also leaves room to add local components, wired to the board or on a local wireless link, that work without the internet either. |
@@ -312,8 +428,6 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 - Detection works without the internet, but the result is only reported through RainMaker, which needs the internet. There is no local alert yet.
 - The accuracy figures come from the original project's data and were not measured on this device.
 - The model was not retrained or tuned for this device's microphone and AFE setup.
-- The result is the class with the highest score. The model metadata defines a threshold of 0.6 (`EI_CLASSIFIER_THRESHOLD`), but the app code does not use it.
-- There is no smoothing, so one wrong result changes the state.
 - If an I²S read fails, the driver's sensor task logs an error and retries immediately, with no delay. A timeout error already waits up to 50 ms.
 - If audio init fails, the audio tasks do not start. The device still runs RainMaker, but it cannot detect crying.
 - If the model sample count is not 16000, `actionTask` logs an error and exits. The other tasks keep running.
@@ -321,11 +435,12 @@ Test setup: clear baby-cry recordings from YouTube played near the device, run f
 - The partition table has only a `factory` app partition and no OTA partitions, so firmware cannot be updated over the air.
 - Verification used recordings played through a speaker (YouTube). It was not tested with a real infant.
 - Higher-pitched speech (a head voice rather than a chest voice), from both female and male speakers, was occasionally detected as crying. While the pitch stayed high, every classification (once per second) returned "crying".
+- The classifier uses a confidence threshold of 0.6. However, high-confidence incorrect classifications may still trigger false detections.
+- There is no classification smoothing, so a single incorrect result that meets the detection criteria can change the crying state.
 
 ## Future Improvements
 - Retrain the model with recordings of higher-pitched speech labeled `noise`, then repeat the false-detection test.
-- Apply the classifier threshold (`EI_CLASSIFIER_THRESHOLD`, 0.6) so uncertain results are not counted as crying.
-- Add smoothing: require several consecutive "crying" results before changing the state. This helps with isolated wrong windows, but not with sustained ones like the speech above.
+- Add classification smoothing to reduce isolated false detections. However, this may not prevent sustained incorrect classifications.
 - Keep RAM and PSRAM usage as low as possible.
 
 <div align="center">
