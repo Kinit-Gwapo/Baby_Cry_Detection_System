@@ -1,35 +1,16 @@
 ## Note
 
-This version was an attempt to run the baby monitor on a classic ESP32 with only **4 MB of SPI flash, limited internal RAM (including IRAM), and no external PSRAM** instead of the original ESP32-S3 N16R8. The attempt was successful: the device performed on-device audio classification and generated crying-status updates and alert reports through ESP RainMaker.
+This version successfully deploys the baby monitor on a classic ESP32 with **4 MB of SPI flash, limited internal RAM (including IRAM), and no PSRAM**, replacing the original ESP32-S3 N16R8. Preliminary testing confirmed on-device audio classification and crying-status and alert reporting through ESP RainMaker.
 
 ## Overview
 
-The device captures one second of audio from an INMP441 microphone using the native ESP-IDF I²S driver. Edge Impulse extracts spectrogram features and classifies the audio as `crying` or `noise`. The model runs locally on the ESP32 and was cloned from an existing Edge Impulse project without retraining.
+The device captures one-second audio windows from an INMP441 microphone using the native ESP-IDF I²S driver. An existing Edge Impulse model classifies each window as `crying` or `noise` without cloud inference. ESP RainMaker provides remote status and alerts.
 
-When the crying state changes, the device updates the read-only **Baby crying** parameter in ESP RainMaker. An alert is raised when crying starts.
+### Learning Objectives
 
-This version uses regular inference instead of continuous inference. An immediate result is not necessary for this application, so recording and classification are performed sequentially to reduce memory pressure.
-
-## Features
-
-- Native I²S audio capture from an INMP441 microphone, without a third-party microphone driver.
-- On-device Edge Impulse classification using an INT8 model compiled with the EON Compiler.
-- One-second recordings at 16 kHz, followed by regular inference.
-- Model-defined crying confidence threshold of 60%, with crying also required to have the highest confidence.
-- RainMaker read-only crying status and alerts when crying starts.
-- Wi-Fi provisioning through Bluetooth LE with MAC-based proof of possession.
-- Confidence scores for both classes printed after every successful inference.
-- Internal RAM statistics printed every five seconds after network startup.
-- Detection and recovery of incomplete audio windows, read failures, and I²S receive-queue overflows.
-- Operation on a classic ESP32 without PSRAM or ESP-SR AFE preprocessing.
-
-## Learning Objectives
-
-- Deploy a pretrained audio classification model on a memory-constrained microcontroller.
-- Read and convert microphone audio using the ESP-IDF I²S API.
-- Understand how model inference, temporary DSP allocations, audio buffers, and networking compete for internal RAM.
-- Adapt the inference strategy and task design to suit the available hardware.
-- Report local classification results to ESP RainMaker.
+- Deployment of a pretrained audio model on a memory-constrained microcontroller.
+- Assessment of RAM requirements for audio capture, DSP, inference, FreeRTOS and networking.
+- Integration of native I²S, Edge Impulse and ESP RainMaker.
 
 ## System Architecture
 
@@ -49,31 +30,28 @@ flowchart TD
     next --> capture
 ```
 
-The firmware uses four application classes:
-
-| Class | Responsibility |
+| Application class | Responsibility |
 |---|---|
-| `AppDriver` | Initializes NVS and the RainMaker network component; starts Wi-Fi provisioning or connection. |
-| `AppAudio` | Configures native I²S, captures audio, runs classification, and reports changes in crying state. |
-| `AppRmaker` | Creates the RainMaker node and device, updates parameters, and raises alerts. |
-| `AppMem` | Reports internal byte-addressable heap statistics. |
+| `AppDriver` | NVS initialization and Wi-Fi provisioning or connection |
+| `AppAudio` | I²S capture, inference and crying-state detection |
+| `AppRmaker` | RainMaker node, parameter updates and alerts |
+| `AppMem` | Internal heap monitoring |
 
-`AppAudio` receives a `std::function<void(bool)>` callback in `main.cpp`. When the crying state changes, this callback calls `AppRmaker::update()`. The audio class does not depend directly on RainMaker.
+The callback passed to `AppAudio` in `main.cpp` connects audio detection to `AppRmaker::update()` without coupling the two classes.
 
 ### Startup Sequence
 
-1. Initialize NVS and the network component.
-2. Initialize and start ESP RainMaker.
-3. Start network provisioning or connect using saved Wi-Fi credentials.
-4. Print the first memory report after network startup returns successfully.
-5. Initialize audio and start the audio task if initialization succeeds.
-6. Print another memory report and start periodic memory monitoring.
+1. NVS and the network component are initialized.
+2. ESP RainMaker is initialized and started.
+3. Wi-Fi provisioning or connection takes place.
+4. Once network startup returns successfully, the first memory report is printed and the audio worker is initialized and started.
+5. A second memory report is printed, followed by periodic reports every five seconds.
 
-The application does not print its own memory statistics while waiting for Wi-Fi provisioning. The RainMaker and ESP-IDF logs remain enabled. Network startup does not explicitly wait for MQTT to connect, so MQTT initialization can still overlap the first audio recording.
+Application audio and heap reporting remain inactive during initial provisioning. Network startup does not explicitly wait for MQTT, so its connection can overlap audio capture.
 
 ### Edge Impulse Model
 
-The model is compiled into the firmware from `tflite-model/`. Its read-only data can reside in flash, while feature extraction and the model's working buffers require RAM. There is no separate model partition or model download at runtime.
+The model is compiled into the firmware from `tflite-model/`; no runtime download or separate model partition is required.
 
 | Item | Value |
 |---|---|
@@ -89,11 +67,11 @@ The model is compiled into the firmware from `tflite-model/`. Its read-only data
 | Performance calibration | Disabled |
 | Inference method | Full-window classification (`run_classifier()`) |
 
-The generated metadata also defines four slices of 4,000 samples for continuous inference, but the current firmware does not use that mode.
+The four 4,000-sample slices defined in the metadata are unused in regular inference.
 
 ### Model Performance
 
-The original model's training and performance figures are retained for reference. They are not measurements of this firmware.
+The original model was cloned without retraining. Its reported training and accuracy figures are:
 
 | Item | Value |
 |---|---|
@@ -101,7 +79,7 @@ The original model's training and performance figures are retained for reference
 | Original float32 accuracy | 93.2% validation, 93.0% test |
 | INT8 accuracy shown in Edge Impulse Studio | 93.01% |
 
-The most recent Edge Impulse Studio deployment estimates use the **Espressif ESP-EYE (ESP32 at 240 MHz)** target with the EON Compiler and INT8 quantization:
+Edge Impulse Studio estimates for the **Espressif ESP-EYE (ESP32 at 240 MHz)**, using EON and INT8:
 
 | Metric | Spectrogram | NN classifier | Total |
 |---|---:|---:|---:|
@@ -138,9 +116,7 @@ The PlatformIO board definition is `esp32dev`.
 | QR code | `espressif/qrcode: "^0.2.0"` |
 | Edge Impulse SDK | Local C++ library export, Studio 1.98.2 |
 
-The dependency versions shown are the constraints from `src/idf_component.yml`. The exact resolved component versions are recorded in `dependencies.lock`, when present.
-
-The ESP-SR AFE, third-party INMP441 drivers, and their supporting components from the previous implementation are no longer required.
+Versions are dependency constraints from `src/idf_component.yml`; resolved versions are recorded in `dependencies.lock`, when present. ESP-SR and external microphone drivers are no longer required.
 
 ## Pin Configuration
 
@@ -155,12 +131,10 @@ The pins are defined directly in `AppAudio.hpp`, not in `sdkconfig.defaults`.
 | VDD | 3.3 V |
 | GND | GND |
 
-The microphone's L/R pin is wired to GND to select the left channel. The ESP32 provides the I²S bit clock and word-select clock. No audio output or external master-clock signal is configured.
-
-GPIO 2 is a strapping pin on the classic ESP32. If the board has trouble booting or flashing, check its external wiring.
+The ESP32 supplies both I²S clocks; no output or external master clock is configured. GPIO 2 is a strapping pin, so external wiring can affect boot or flashing.
 
 <div align="center">
-    
+
 <img width="516" height="846" alt="Circuit Diagram - Classic ESP32" src="https://github.com/user-attachments/assets/c4e8f9bd-0ae6-4c02-9527-110f7df17da1" />
 
 </div>
@@ -179,9 +153,9 @@ GPIO 2 is a strapping pin on the classic ESP32. If the board has trouble booting
 | Samples per model window | 16,000 signed 16-bit mono samples |
 | PCM storage | Eight allocations of 2,000 samples (4,000 bytes each) |
 
-The native driver reads stereo frames so that the microphone's left slot can be extracted reliably. The right slot is discarded. The firmware converts 32-bit microphone words to 16-bit PCM by shifting right by 16 bits. The PCM values are converted to floats only when Edge Impulse requests samples through its signal callback.
+The firmware extracts the left slot, shifts the 32-bit samples right by 16 bits and converts PCM to floats only when requested by the Edge Impulse signal callback.
 
-The code discards 17 read blocks during initial microphone startup and two blocks when restarting after a successful capture cycle. This gives the microphone time to produce valid samples after its clocks resume.
+Microphone startup discards 17 read blocks initially and two after a successful capture cycle to allow clock stabilization.
 
 ## Task Design
 
@@ -190,13 +164,9 @@ The code discards 17 read blocks during initial microphone startup and two block
 | `audio` | 1 | 4 | 12,288 | Captures one window, pauses I²S, runs Edge Impulse inference, logs confidence and reports crying-state changes. |
 | Memory timer callback | ESP timer task | — | Shared timer-task stack | Reports heap statistics every five seconds. |
 
-ESP-IDF also creates its own networking, Bluetooth, timer, and system tasks. They are not counted as application-created audio tasks.
-
-There is no separate audio capture task, audio queue, AFE task, or mutex-protected shared audio window. The native I²S driver still manages its internal DMA buffers and receive queue. Its overflow callback increments a counter protected by a critical section. If a read fails, returns incomplete data, or the counter changes, the current recording is discarded and retried.
+ESP-IDF manages its own networking, Bluetooth and system tasks. The single audio worker disables I²S during inference, eliminating the need for additional application audio queues, AFE tasks and shared-buffer mutexes. The driver retains its DMA buffers and receive queue. Failed or incomplete reads and receive-queue overflows cause the current window to be discarded and retried.
 
 ### Classification Logic
-
-A crying result is accepted only when:
 
 ```cpp
 audio_utils::is_crying(
@@ -205,9 +175,9 @@ audio_utils::is_crying(
     float(EI_CLASSIFIER_THRESHOLD));
 ```
 
-Index 0 is crying and index 1 is noise. The helper returns true only when the crying confidence is at least 0.6 and strictly greater than the noise confidence. Equal scores are rejected. A state change is sent to RainMaker, and an alert is raised only when entering the crying state. Confidence scores are always printed after a successful inference, even when the state does not change.
+The helper accepts crying only when its confidence is at least 60% and strictly greater than noise. Equal scores are rejected.
 
-The I²S channel is paused during inference. The next recording begins after classification and notification handling, rather than overlapping the previous recording.
+Both scores are printed after every successful inference. RainMaker receives updates to the read-only **Baby crying** parameter only when the state changes, with an alert when crying begins.
 
 ## Repository Structure
 
@@ -241,35 +211,25 @@ ESP32_Smart-Baby-Monitor/
     └── .pio/               # Generated build output
 ```
 
-The three Edge Impulse directories must remain at the repository root. The build checks their existence before compiling the firmware.
+CMake checks for the three Edge Impulse directories at the repository root before compilation.
 
 ## Getting Started
 
-1. Clone the repository and open the firmware folder:
+### Building the Project
 
-   ```bash
-   git clone https://github.com/Kinit-Gwapo/ESP32_Smart-Baby-Monitor.git
-   cd ESP32_Smart-Baby-Monitor/ESP32_Firmware
-   ```
-
-2. Install PlatformIO, open the `ESP32_Firmware` folder, and connect the microphone according to the pin table.
-3. Build and upload the firmware.
-4. Pair an unprovisioned device using the ESP RainMaker app and Bluetooth LE. If QR display is enabled in the network component, scan the QR code from the serial monitor. Pairing uses MAC-based proof of possession (`POP_TYPE_MAC`).
-5. Open the serial monitor to check audio confidence, inference errors, and memory usage. View crying status and alerts in RainMaker.
-
-The RainMaker factory partition must contain or obtain the credentials required by the chosen RainMaker claiming/provisioning workflow. Preserve the factory data if it has already been provisioned; reflashing the application is different from erasing the entire flash chip.
-
-## Building the Project
-
-Run from `ESP32_Firmware/`:
+The firmware is built from the `ESP32_Firmware` folder using PlatformIO:
 
 ```bash
+git clone https://github.com/Kinit-Gwapo/ESP32_Smart-Baby-Monitor.git
+cd ESP32_Smart-Baby-Monitor/ESP32_Firmware
 pio run -e esp32dev
 pio run -e esp32dev -t upload
 pio device monitor --baud 115200
 ```
 
-The build uses the `esp32dev` environment, ESP-IDF, and `partition.csv`. PlatformIO embeds the RainMaker MQTT, claim-service, and OTA server certificates from the managed RainMaker component. The presence of an OTA certificate does not enable OTA firmware updates with the current partition layout.
+An unprovisioned device is paired through the ESP RainMaker app using BLE and MAC-based proof of possession (`POP_TYPE_MAC`). The serial monitor displays the QR code when enabled by the network component, as well as audio confidence and heap statistics after provisioning.
+
+RainMaker factory credentials should be preserved during firmware updates. Flashing the application differs from erasing the entire chip. The build embeds MQTT, claim-service and OTA server certificates; the OTA certificate alone does not enable OTA firmware updates.
 
 ### SDK Configuration
 
@@ -283,7 +243,7 @@ The build uses the `esp32dev` environment, ESP-IDF, and `partition.csv`. Platfor
 | BTC task stack | 8,192 bytes |
 | RainMaker factory partition | `fctry` |
 
-These settings are stored in `sdkconfig.defaults`. Environment-specific `sdkconfig.esp32dev` is generated during configuration and can be excluded from Git as long as the required settings are retained in the defaults. Track the dependency lockfile if available to preserve the resolved component versions.
+`sdkconfig.defaults` stores the required settings. The generated `sdkconfig.esp32dev` can be excluded from version control if the defaults reproduce the configuration. The dependency lockfile preserves resolved versions.
 
 ### Partition Table
 
@@ -294,7 +254,7 @@ These settings are stored in `sdkconfig.defaults`. Environment-specific `sdkconf
 | `factory` | app | factory | `0x10000` | 4,008 KiB (`0x3ea000`) |
 | `fctry` | data | nvs | `0x3fa000` | 24 KiB |
 
-The `factory` partition contains the firmware and embedded Edge Impulse model. The `fctry` partition stores RainMaker factory data. The layout fills the 4 MiB flash chip, including bootloader, partition-table and reserved areas. There is no separate ESP-SR model partition and no OTA app slot.
+The `factory` partition holds the firmware and model, while `fctry` stores RainMaker factory data. The layout fills the 4 MiB flash and has no separate model or OTA app partition.
 
 ### Build Rules
 
@@ -305,11 +265,9 @@ The `factory` partition contains the firmware and embedded Edge Impulse model. T
 - `gather.cc` is compiled with `-O0` as a workaround for an earlier Xtensa GCC internal compiler error.
 - The current component CMake file explicitly requires `espressif__esp-dsp` and `espressif__rmaker_app_network`; the firmware uses the native ESP-IDF I²S driver, not an external microphone component.
 
-If switching from the earlier ESP32-S3 environment, back up any custom generated SDK configuration, use the classic ESP32 defaults, and clean the old build cache before rebuilding. Do not manually modify managed components.
+Migration from the ESP32-S3 requires the classic ESP32 defaults and a clean build cache. Custom SDK settings should be backed up; managed components remain unmodified.
 
 ## Memory Requirements
-
-The main purpose of this hardware change was to understand the application's RAM requirements instead of depending on PSRAM.
 
 ### Earlier ESP32-S3 vs. Classic ESP32
 
@@ -321,11 +279,11 @@ The main purpose of this hardware change was to understand the application's RAM
 | Internal RAM used between inferences | About 200 KB | 206,248 bytes (201.4 KiB) |
 | Internal RAM free between inferences | About 100 KB | 79,968 bytes (78.1 KiB) |
 
-The earlier values came from observations during ESP32-S3 testing, not a saved log. The classic ESP32 values come from a preliminary serial log recorded before the unit-test refactor. This is a comparison of the earlier and current **application implementations**, not an isolated measurement of the trained model. The combined RAM usage decreased substantially, but the removal of the AFE and changes to audio buffering and inference all contributed to that difference.
+The ESP32-S3 values are approximate observations; the classic ESP32 values come from a preliminary serial log before the test refactor. The comparison measures the complete applications, not the model alone.
 
 ### Internal Heap on the Classic ESP32
 
-`AppMem` measures internal, byte-addressable heap memory using `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`. These values do not represent the entire on-chip SRAM or the size of the instruction RAM alone.
+`AppMem` measures internal, byte-addressable heap memory using `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
 
 | Metric | Observed result |
 |---|---:|
@@ -338,7 +296,7 @@ The earlier values came from observations during ESP32-S3 testing, not a saved l
 | Largest free block between inferences | 43,008 bytes (42 KiB) |
 | Minimum free heap reported since boot | 15,996 bytes (15.6 KiB) |
 
-The boot log also listed an approximately 11 KiB IRAM heap region. This is separate from the byte-addressable internal heap figures above. The observed reduction in free heap during startup or inference includes other system activity and cannot be treated as an isolated model allocation measurement.
+The boot log also listed an approximately 11 KiB IRAM heap region. The monitored heap is not a measurement of instruction RAM, total SRAM or model-only allocations.
 
 ### Audio Memory
 
@@ -350,34 +308,28 @@ The boot log also listed an approximately 11 KiB IRAM heap region. This is separ
 | Audio task stack | 12,288 bytes |
 | Subtotal | 54,528 bytes |
 
-The subtotal excludes allocation overhead, DMA descriptors, I²S driver structures, Edge Impulse working memory, networking and other system components.
+The subtotal excludes allocator overhead, DMA descriptors, driver structures, inference and networking allocations. Segmented PCM avoids a single contiguous 32,000-byte allocation.
 
-The PCM window is split into smaller allocations because free heap is not necessarily one contiguous block. This reduces the size of each required allocation without reducing the total sample count.
+### Memory Optimization
 
-### What Changed During the Port
+Continuous inference failed to allocate DSP matrices and the tensor arena because of limited contiguous RAM and competition with network startup. Regular inference avoids the continuous-feature buffer. Temporary allocations are released between inferences, with a largest free block of 43,008 bytes compared with 25,600 bytes during the earlier continuous-inference attempt.
 
-Continuous inference originally ran into DSP allocation failures and could not allocate the tensor arena or an additional feature matrix. There was free RAM, but the largest contiguous free block was too small for some allocations. Continuous inference also competed with RainMaker and the TLS connection during startup.
-
-Regular inference removes the persistent continuous-feature buffer and uses a single sequential recording/classification task. Temporary allocations are released after inference, allowing free heap to return to approximately its earlier level. The preliminary hardware log shows a 42 KiB contiguous block between inferences, compared with a previously observed 25,600-byte block during the continuous-inference attempt.
-
-Flash is useful for storing the firmware, embedded model weights and other read-only data. It cannot directly substitute for writable RAM needed by the tensor arena, DSP matrices, DMA buffers or task stacks.
+SPI flash stores the firmware and read-only model data. Writable tensor arenas, DSP matrices, DMA buffers and task stacks still require RAM.
 
 ## Unit Testing
 
-Unit testing uses Unity 2.6.1 through PlatformIO. The firmware and native test suite now share the same hardware-independent functions in `AppAudioUtils.hpp`. This allows the application logic to be tested directly on the development computer without connecting an ESP32.
-
-The previous circular-buffer tests were replaced with tests for the current segmented PCM window. The classification and state-change tests were updated to match the current firmware.
+Unity 2.6.1 tests the production functions in `AppAudioUtils.hpp` on the development computer, independent of ESP-IDF and hardware. The suite covers the current segmented PCM window rather than the former circular buffer.
 
 ### Test Coverage
 
 | Function | Purpose | Test cases |
 |---|---|---:|
-| `convert_sample()` | Convert 32-bit microphone samples to signed 16-bit PCM, including boundary values | 6 |
-| `append_frames()` | Extract left-channel samples, fill segmented PCM storage, and stop at the end of a complete one-second window without overwriting | 5 |
-| `read_samples()` | Preserve sample order across chunks; check offset, length, and boundary conditions | 6 |
-| `valid_audio_read()` | Reject failed reads, incomplete reads, and receive-queue overflows | 4 |
-| `is_crying()` | Verify the 0.6 threshold, compare crying and noise scores, and reject equal scores | 8 |
-| `update_crying_state()` | Update the state before invoking callbacks; notify only on a change; support an empty callback | 5 |
+| `convert_sample()` | Converts 32-bit microphone samples to signed 16-bit PCM | 6 |
+| `append_frames()` | Extracts the left channel and fills the segmented PCM window without overwriting | 5 |
+| `read_samples()` | Preserves sample order and checks offset and length bounds | 6 |
+| `valid_audio_read()` | Rejects failed or incomplete reads and receive-queue overflows | 4 |
+| `is_crying()` | Applies the threshold and compares confidence scores | 8 |
+| `update_crying_state()` | Updates the state before callback invocation and notifies only on changes | 5 |
 | **Total** | | **34** |
 
 ### Native Testing
@@ -394,24 +346,13 @@ test_filter = test_audio
 build_flags = -std=c++17
 ```
 
-Run from the firmware folder:
+The test command from the firmware folder is:
 
 ```bash
 pio test -e native
 ```
 
 ### Test Results
-
-The native test run completed successfully.
-
-| Category | Passed | Failed |
-|---|---:|---:|
-| Audio sample conversion | 6 | 0 |
-| Segmented audio window | 11 | 0 |
-| I²S read validation | 4 | 0 |
-| Classification | 8 | 0 |
-| Crying state and callbacks | 5 | 0 |
-| **Total** | **34** | **0** |
 
 ```text
 Environment    Test        Status    Duration
@@ -421,15 +362,11 @@ native         test_audio  PASSED    00:00:14.319
 34 test cases: 34 succeeded in 00:00:14.319
 ```
 
-All 34 tests passed, a 100% pass rate for the defined unit tests. This is not a measurement of model accuracy.
-
-### Test Scope
-
-Native testing covers the same utility functions used in the firmware, without requiring ESP-IDF or the external components. Embedded testing is optional for these functions. Actual microphone operation, I²S timing and overflow handling on hardware, FreeRTOS task execution, model inference, memory usage and RainMaker communication must still be checked using the physical ESP32.
+Native testing verifies the utility functions, not model accuracy or physical operation. Microphone capture, inference, FreeRTOS scheduling, memory usage and RainMaker communication require hardware verification.
 
 ## Static Code Analysis
 
-Cppcheck and Clang-Tidy were run through PlatformIO against the updated classic ESP32 firmware. Selected external SDK, model-parameter and managed-component paths are excluded from the checks so that analysis focuses on the application code.
+Cppcheck and Clang-Tidy analyze the application code through PlatformIO, excluding selected external SDK, model and managed-component paths.
 
 ```bash
 pio check -e esp32dev
@@ -451,17 +388,15 @@ include/AppAudioUtils.hpp:17: [medium:warning] 3 adjacent parameters of 'valid_a
 include/AppAudioUtils.hpp:50: [medium:warning] 2 adjacent parameters of 'read_samples' of similar type ('size_t') are easily swapped by mistake [bugprone-easily-swappable-parameters]
 ```
 
-The warnings concern the possibility of accidentally swapping arguments that have similar or convertible types. They do not identify an actual incorrect call. The current parameter order has been retained to keep the functions simple, and the relevant behavior is covered by unit tests.
-
-The checks use the configuration in `platformio.ini`. Both tools passed; the two remaining warnings are documented rather than hidden.
+Both warnings concern potentially swappable arguments, not confirmed incorrect calls. The existing signatures remain in place, with related behavior covered by unit tests.
 
 ## Functional Verification
 
-**Status: Pending for the updated classic ESP32 firmware.** The native unit tests and static analysis are complete, but controlled hardware tests have not yet been repeated after the latest changes.
+**Status: Controlled verification of the updated firmware is pending.**
 
 ### Preliminary Classic ESP32 Hardware Run
 
-A preliminary serial log recorded before the unit-test refactor confirms that the firmware boots, connects to RainMaker, captures audio windows, runs Edge Impulse classification, updates the crying parameter and reports alerts without external PSRAM.
+A serial log recorded before the utility refactor provided the following preliminary hardware results:
 
 | Test or metric | Observed result |
 |---|---|
@@ -479,9 +414,7 @@ A preliminary serial log recorded before the unit-test refactor confirms that th
 | Discarded audio windows | 2 during startup; classification recovered |
 | Memory behavior | Free heap returned to about 80 KB between inference cycles |
 
-The logs contain state updates and alerts when the threshold was met, followed by updates clearing the crying state. They confirm the classification and reporting code paths, but do not independently verify delivery to a phone or establish detection accuracy.
-
-Example output from the saved log:
+Example serial output:
 
 ```text
 I (10712) audio: Inference 371 ms; free=79884 largest=43008
@@ -493,82 +426,54 @@ I (237052) app-mem: largest     :      43008 (bytes)
 I (237052) app-mem: minimum     :      15996 (bytes)
 ```
 
-The varying confidence scores and successful inference logs show classification is operating. A controlled microphone test using silence and known sounds is still needed to independently measure input quality. This preliminary log does not provide ground-truth labels for each recording, so its six threshold-crossing results cannot be used to calculate accuracy or a false-positive rate.
+The log confirms inference and reporting code paths, not phone alert delivery or detection accuracy. Its recordings lack ground-truth labels, so false-positive rates cannot be calculated.
 
-### Historical ESP32-S3 Sound Tests
+### Controlled Sound Tests
 
-The previous ESP32-S3 implementation was tested for about one hour using recorded baby cries played from YouTube, at distances up to 3.6 m, in different rooms and with background noise.
+The earlier ESP32-S3 was tested for approximately one hour using recorded cries, distances up to 3.6 m, different rooms and background noise. Its results predate the 0.6 confidence threshold. The same tests remain pending on the classic ESP32.
 
-| Historical test | Observed result |
-|---|---|
-| Recorded cry near the microphone | Detected |
-| Recorded cry at distances up to 3.6 m | Detected |
-| Recorded cry with background and crowd noise | Detected |
-| Recorded cry in different rooms | Detected |
-| Normal room noise | No false detections observed |
-| Silence | No false detections observed |
-| Cry stops | Crying status turned off |
-| Sustained higher-pitched speech | Occasional false detections |
-
-These results were obtained before the confidence threshold was implemented and under the earlier ESP32-S3 audio-processing design. The same controlled tests have not yet been documented for the current classic ESP32 firmware.
-
-### Planned Functional Tests
-
-| Test | Expected result | Status |
-|---|---|---|
-| Recorded baby cry near the microphone | Crying status turns on and an alert is raised | Pending |
-| Recorded baby cry at distances up to 3.6 m | Crying is detected where audio is sufficiently clear | Pending |
-| Recorded cry with background or crowd noise | Crying is detected | Pending |
-| Recorded cry in different rooms | Crying is detected where audio is sufficiently clear | Pending |
-| Normal room noise and silence | Crying status remains off | Pending |
-| Crying stops | Crying status turns off after classification | Pending |
-| Higher-pitched speech | Crying status remains off | Pending |
-| Extended operation and network reconnection | Inference resumes or continues without persistent memory failures | Pending |
-| RainMaker status and alert delivery | Status and alerts are received in the app | Pending |
-
-Results will be recorded after testing, including detection distance, false detections, memory behavior and inference latency.
+| Test | Expected result | Previous ESP32-S3 | Classic ESP32 |
+|---|---|---|---|
+| Recorded cry near the microphone | Crying status on; alert raised | Detected | Pending |
+| Recorded cry up to 3.6 m away | Crying detected if audio is sufficiently clear | Detected | Pending |
+| Cry with background or crowd noise | Crying detected | Detected | Pending |
+| Cry in different rooms | Crying detected if audio is sufficiently clear | Detected | Pending |
+| Normal room noise | Crying status remains off | No false detections observed | Pending |
+| Silence | Crying status remains off | No false detections observed | Pending |
+| Crying stops | Crying status turns off | Turned off | Pending |
+| Sustained higher-pitched speech | Crying status remains off | Occasional false detections | Pending |
+| Extended operation and reconnection | No persistent inference or memory failures | Not documented | Pending |
+| RainMaker status and alert delivery | Status and alerts received in the app | Not independently documented | Pending |
 
 ## Engineering Decisions
 
 | Decision | Reason |
 |---|---|
-| Move from ESP32-S3 to classic ESP32 | Demonstrate deployment on more constrained hardware, expose actual RAM requirements, and eliminate dependence on PSRAM. |
-| Use native ESP-IDF I²S | Remove incompatible microphone component dependencies and keep microphone configuration in the application. |
-| Remove ESP-SR AFE | Reduce dependencies and working memory; the original trained model can accept raw PCM through the Edge Impulse SDK. |
-| Use regular inference | Continuous inference required additional feature storage and failed under the available memory constraints. A roughly 1.4-second cycle is acceptable for the intended experiment. |
-| Use one audio worker | Sequential capture and classification avoid sharing an audio window between tasks and eliminate the additional audio task and queues. |
-| Segment the PCM window | Avoid requiring a single contiguous 32,000-byte allocation in a fragmented heap. |
-| Pause I²S during inference | Avoid continuously filling receive buffers when the worker is processing the previous recording. |
-| Use the model's threshold | Keep the original 60% confidence requirement and require crying to score higher than noise. |
-| Report only state changes | Avoid unnecessary RainMaker updates and repeated alerts for an unchanged crying state; serial confidence logging remains independent. |
-| Increase Bluetooth callback task stack | Address an observed `BTC_TASK` stack overflow during RainMaker BLE authentication. |
-| Start audio and memory logs after Wi-Fi startup | Avoid running the audio application during initial Wi-Fi provisioning. |
-| Share utility functions with native unit tests | Test the production audio-processing logic without duplicating its implementation. |
-| Compile the model into firmware | Keep inference local and avoid downloading the model at runtime. |
-| Monitor the largest free block and minimum free heap | Total available RAM alone did not explain the allocation failures; contiguous memory and peak usage also matter. |
+| Classic ESP32 deployment | Exposes memory constraints that the previous PSRAM-equipped board masked. |
+| Native I²S and no ESP-SR AFE | Removes incompatible dependencies and reduces processing overhead. |
+| Regular rather than continuous inference | Prioritizes reliable operation within available RAM over immediate detection. |
+| Larger Bluetooth callback task stack | Addresses the observed `BTC_TASK` stack overflow during BLE authentication. |
+| Delayed audio startup | Reduces memory contention during initial provisioning. |
+| Shared utility functions | Keeps native tests aligned with production behavior. |
 
 ## Limitations
 
-- Audio is not captured while inference runs. Short cries occurring entirely during this gap can be missed.
-- The device classifies independent one-second recordings, not overlapping windows. There is no classification smoothing.
-- The model has not been retrained or tuned for the new microphone-processing pipeline without AFE. High-confidence incorrect classifications can still trigger alerts.
-- Model accuracy figures come from the original project or Edge Impulse Studio, not controlled testing of the current device.
-- A failed capture is discarded; a failed inference leaves the last reported crying state unchanged.
-- If audio initialization fails, the audio task does not start; the RainMaker application can continue, but it cannot detect crying.
-- The application requires successful network startup before beginning audio monitoring. Once running, inference itself is local, but remote RainMaker reporting requires connectivity. There is no local alert or store-and-forward mechanism.
-- Wi-Fi reconnection and MQTT/TLS reconnects can temporarily increase RAM usage. Long-term operation and reconnection under memory pressure have not yet been verified.
-- The current partition table has only one factory application partition, so OTA firmware updates are not supported.
-- Sound testing used recordings in the previous implementation; the system has not been validated with a real infant and should not be relied on as the only method of supervising a child.
+- Capture pauses during inference, so short cries may be missed.
+- Classification uses non-overlapping windows without smoothing; high-confidence errors can change the crying state.
+- The model has not been retrained for the current raw microphone pipeline. Its reported accuracy does not establish device accuracy.
+- Failed captures are discarded. Failed inference leaves the previous state unchanged, and failed initialization prevents detection.
+- Audio startup depends on network startup; remote alerts require connectivity. No local alert or store-and-forward mechanism exists.
+- Long-term operation and reconnection under memory pressure remain unverified.
+- OTA updates are unavailable with the factory-only application layout.
+- Earlier sound testing used playback recordings, not a real infant. The prototype is not a substitute for direct supervision.
 
 ## Future Improvements
 
-- Repeat the controlled crying, silence, background noise, high-pitched speech and distance tests on the classic ESP32 using the current 60% threshold.
-- Monitor heap and inference timing over a longer run, including Wi-Fi disconnects and reconnects.
-- Measure microphone sample range and RMS to independently verify I²S input quality.
-- Investigate model-only and network-only RAM measurements to distinguish their memory requirements.
-- Maintain the native tests and repeat static analysis when the audio architecture changes.
-- Retrain or optimize the model for high-pitched speech false positives if the updated tests show that they still occur.
-- Consider classification smoothing or a local alert if required, while maintaining reasonable detection latency.
+- Completion of the planned functional verification, including extended operation and network reconnection.
+- Measurement of microphone sample range and RMS, and separate profiling of model and network RAM.
+- Model retraining with higher-pitched speech labeled as noise if false detections persist.
+- Evaluation of classification smoothing and local alerts within latency and memory constraints.
+- Continued unit testing and static analysis after firmware changes.
 
 ## References and Acknowledgements
 
