@@ -249,7 +249,7 @@ The firmware is built from the `ESP32_Firmware` folder using PlatformIO:
 
 ```bash
 git clone https://github.com/Kinit-Gwapo/Baby_Cry_Detection_System.git
-cd ESP32_Smart-Baby-Monitor/ESP32_Firmware
+cd Baby_Cry_Detection_System/ESP32_Firmware
 pio run -e esp32dev
 pio run -e esp32dev -t upload
 pio device monitor --baud 115200
