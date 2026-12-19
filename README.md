@@ -6,6 +6,10 @@ This version successfully deploys the baby monitor on a classic ESP32 with **4 M
 
 The device captures one-second audio windows from an INMP441 microphone using the native ESP-IDF I²S driver. An existing Edge Impulse model classifies each window as `crying` or `noise` without cloud inference. ESP RainMaker provides remote status and alerts.
 
+### Video Demo
+
+https://youtube.com/shorts/FGJlKKYMMis
+
 ### Learning Objectives
 
 - Deployment of a pretrained audio model on a memory-constrained microcontroller.
