@@ -1,6 +1,6 @@
 ## Note
 
-This version successfully deploys the baby monitor on a classic ESP32 with **4 MB of SPI flash, limited internal RAM (including IRAM), and no PSRAM**, replacing the original ESP32-S3 N16R8. Preliminary testing confirmed on-device audio classification and crying-status and alert reporting through ESP RainMaker.
+This version successfully deploys the baby monitor on a classic ESP32 with **4 MB of SPI flash, limited internal RAM (including IRAM), and no PSRAM**, replacing the original ESP32-S3 N16R8. Hardware testing confirmed on-device audio classification, network reconnection and responsive ESP RainMaker notifications without PSRAM.
 
 ## Overview
 
@@ -314,12 +314,12 @@ Migration from the ESP32-S3 requires the classic ESP32 defaults and a clean buil
 | SPI flash capacity | 16 MB | 4 MB |
 | External PSRAM capacity | 8 MB | None |
 | PSRAM used | About 300 KB | 0 |
-| Internal RAM used between inferences | About 200 KB | 206,248 bytes (201.4 KiB) |
-| Internal RAM free between inferences | About 100 KB | 79,968 bytes (78.1 KiB) |
+| Internal RAM used between inferences | About 200 KB | 206,288–206,308 bytes (about 201.5 KiB) |
+| Internal RAM free between inferences | About 100 KB | 79,924–79,944 bytes (about 78.1 KiB) |
 
 </div>
 
-The ESP32-S3 values are approximate observations; the classic ESP32 values come from a preliminary serial log before the test refactor. The comparison measures the complete applications, not the model alone.
+The ESP32-S3 values are approximate observations; the classic ESP32 values come from the functional verification log. The comparison measures the complete applications, not the model alone.
 
 ### Internal Heap on the Classic ESP32
 
@@ -329,18 +329,16 @@ The ESP32-S3 values are approximate observations; the classic ESP32 values come 
 
 | Metric | Observed result |
 |---|---:|
-| Total monitored internal heap | 286,216 bytes (279.5 KiB) |
-| Free before audio initialization | 183,980 bytes |
-| Free immediately after audio initialization/start | 128,120 bytes |
-| Typical free between inferences (later in test) | 79,968 bytes (78.1 KiB) |
-| Typical used between inferences | 206,248 bytes (201.4 KiB) |
-| Lowest periodically sampled free memory | 24,524 bytes (23.9 KiB) |
+| Total monitored internal heap | 286,232 bytes (279.5 KiB) |
+| Typical free between inferences (later in test) | 79,924–79,944 bytes (about 78.1 KiB) |
+| Typical used between inferences | 206,288–206,308 bytes (about 201.5 KiB) |
+| Lowest periodically sampled free memory | 24,472 bytes (23.9 KiB) |
 | Largest free block between inferences | 43,008 bytes (42 KiB) |
-| Minimum free heap reported since boot | 15,996 bytes (15.6 KiB) |
+| Minimum free heap reported since boot | 16,340 bytes (16.0 KiB) |
 
 </div>
 
-The boot log also listed an approximately 11 KiB IRAM heap region. The monitored heap is not a measurement of instruction RAM, total SRAM or model-only allocations.
+In the earlier startup log, free heap was 183,980 bytes before audio initialization and 128,120 bytes immediately after audio startup. The boot log also listed an approximately 11 KiB IRAM heap region. The monitored heap is not a measurement of instruction RAM, total SRAM or model-only allocations.
 
 ### Audio Memory
 
@@ -448,66 +446,77 @@ Both warnings concern potentially swappable arguments, not confirmed incorrect c
 
 ## Functional Verification
 
-**Status: Controlled verification of the updated firmware is pending.**
+The classic ESP32 was tested using white noise, crowd noise and two different baby-cry recordings. Both cry recordings were tested at distances ranging from directly in front of the microphone to 360 cm (3.6 m).
 
-### Preliminary Classic ESP32 Hardware Run
+### Sound Tests
 
 <div align="center">
 
-A serial log recorded before the utility refactor provided the following preliminary hardware results:
+| Test | Expected result | Observed result |
+|---|---|---|
+| White noise | Classified as noise | Mixed results; noise rejection was inconsistent |
+| Crowd noise | Classified as noise | Good noise rejection |
+| First baby-cry recording (direct to 3.6 m) | Classified as crying | Acceptable detection |
+| Second baby-cry recording (direct to 3.6 m) | Classified as crying | Very good detection |
 
-| Test or metric | Observed result |
-|---|---|
-| Boot on a classic ESP32 with 4 MB flash | Successful |
-| Wi-Fi and MQTT connection | Successful |
-| Successful classification cycles | 181 |
-| Observation period between first and last classification | About 4 minutes 12 seconds |
-| First successful inference time | 371 ms |
-| Median classification interval | 1,400 ms |
-| Confidence logging | Both crying and noise scores were printed |
-| Highest crying confidence | 93.36% |
-| Results meeting the 60% crying threshold | 6 |
-| RainMaker crying alerts reported in device logs | 6 |
-| Inference errors | None observed |
-| Discarded audio windows | 2 during startup; classification recovered |
-| Memory behavior | Free heap returned to about 80 KB between inference cycles |
+</div>
+
+Detection performance varied between recordings. The second cry recording produced better results than the first, while white noise was not consistently rejected. The observations are qualitative; detection rates at each distance were not measured.
+
+### Runtime Results
+
+The functional verification serial log covered approximately 10 minutes and 48 seconds between the first and last recorded inference.
+
+<div align="center">
+
+| Metric | Observed result |
+|---|---:|
+| Successful inference cycles | 467 |
+| Median classification interval | 1,390 ms |
+| Windows classified as crying | 84 |
+| Windows classified as noise | 383 |
+| Highest crying confidence | 99.61% |
+| RainMaker crying alerts reported in device logs | 23 |
+| Crying-state updates | 47 (23 true, 24 false) |
+| Inference errors | 0 |
+| Discarded audio windows | 0 |
+| Final consecutive noise classifications | 146 |
 
 </div>
 
 Example serial output:
 
 ```text
-I (10712) audio: Inference 371 ms; free=79884 largest=43008
-I (10712) audio: Crying: 52.73% | Noise: 47.27%
-...
-I (237052) app-mem: ------- mem stats -------
-I (237052) app-mem: internal    :      79968 (free) /     286216 (total)
-I (237052) app-mem: largest     :      43008 (bytes)
-I (237052) app-mem: minimum     :      15996 (bytes)
+I (355872) audio: Crying: 97.66% | Noise: 2.34%
+I (359492) app-mem: ------- mem stats -------
+I (359492) app-mem: internal    :      79924 (free) /     286232 (total)
+I (359492) app-mem: largest     :      43008 (bytes)
+I (359492) app-mem: minimum     :      16340 (bytes)
 ```
 
-The log confirms inference and reporting code paths, not phone alert delivery or detection accuracy. Its recordings lack ground-truth labels, so false-positive rates cannot be calculated.
+The device completed the recorded run without inference errors or discarded windows. Free heap recovered to approximately 80 KB between inferences.
 
-### Controlled Sound Tests
+The serial log does not associate each audio window with a ground-truth label. The classification counts therefore describe model outputs, not correct detections or an accuracy percentage.
 
-The earlier ESP32-S3 was tested for approximately one hour using recorded cries, distances up to 3.6 m, different rooms and background noise. Its results predate the 0.6 confidence threshold. The same tests remain pending on the classic ESP32.
+### Network and Notification Tests
 
 <div align="center">
 
-| Test | Expected result | Previous ESP32-S3 | Classic ESP32 |
-|---|---|---|---|
-| Recorded cry near the microphone | Crying status on; alert raised | Detected | Pending |
-| Recorded cry up to 3.6 m away | Crying detected if audio is sufficiently clear | Detected | Pending |
-| Cry with background or crowd noise | Crying detected | Detected | Pending |
-| Cry in different rooms | Crying detected if audio is sufficiently clear | Detected | Pending |
-| Normal room noise | Crying status remains off | No false detections observed | Pending |
-| Silence | Crying status remains off | No false detections observed | Pending |
-| Crying stops | Crying status turns off | Turned off | Pending |
-| Sustained higher-pitched speech | Crying status remains off | Occasional false detections | Pending |
-| Extended operation and reconnection | No persistent inference or memory failures | Not documented | Pending |
-| RainMaker status and alert delivery | Status and alerts received in the app | Not independently documented | Pending |
+| Test | Observed result |
+|---|---|
+| Network reconnection | Successful |
+| RainMaker crying notifications | Received promptly following terminal classification |
+| RainMaker crying-state reporting | Successful |
 
 </div>
+
+Notification delay and reconnection time were not measured separately.
+
+### Previous ESP32-S3 Verification
+
+Before the 0.6 confidence threshold was introduced, the ESP32-S3 was tested for approximately one hour. Recorded cries were detected at distances up to 3.6 m, in different rooms and with background noise. No false detections were observed during normal room noise or silence, although sustained higher-pitched speech occasionally triggered crying detection. Crying status turned off after playback stopped.
+
+Room-to-room tests, crying with simultaneous background noise, silence and higher-pitched speech have not been separately documented for the classic ESP32.
 
 ## Engineering Decisions
 
@@ -528,18 +537,18 @@ The earlier ESP32-S3 was tested for approximately one hour using recorded cries,
 
 - Capture pauses during inference, so short cries may be missed.
 - Classification uses non-overlapping windows without smoothing; high-confidence errors can change the crying state.
-- The model has not been retrained for the current raw microphone pipeline. Its reported accuracy does not establish device accuracy.
+- The model has not been retrained for the current raw microphone pipeline. White-noise rejection and detection across different cry recordings remain inconsistent.
 - Failed captures are discarded. Failed inference leaves the previous state unchanged, and failed initialization prevents detection.
 - Audio startup depends on network startup; remote alerts require connectivity. No local alert or store-and-forward mechanism exists.
-- Long-term operation and reconnection under memory pressure remain unverified.
+- Network reconnection was successful during testing, but long-term reliability under repeated reconnection and memory pressure has not been measured.
 - OTA updates are unavailable with the factory-only application layout.
-- Earlier sound testing used playback recordings, not a real infant. The prototype is not a substitute for direct supervision.
+- Sound testing used playback recordings, not a real infant. The prototype is not a substitute for direct supervision.
 
 ## Future Improvements
 
-- Completion of the planned functional verification, including extended operation and network reconnection.
+- Extended runtime testing and measurement of notification latency, reconnection time and the remaining sound-test conditions.
 - Measurement of microphone sample range and RMS, and separate profiling of model and network RAM.
-- Model retraining with higher-pitched speech labeled as noise if false detections persist.
+- Model retraining with white noise and other difficult noise samples; higher-pitched speech can be included if false detections persist.
 - Evaluation of classification smoothing and local alerts within latency and memory constraints.
 - Continued unit testing and static analysis after firmware changes.
 
